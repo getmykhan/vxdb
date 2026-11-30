@@ -5,7 +5,32 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.1] - 2026-07-12
+## [0.6.0] - 2026-11-30
+
+Affects: Agent
+
+### Added
+
+- **Importance-weighted recall.** `WorkingMemory.add(..., importance=)` and
+  `add_many(..., importances=)` weight items (default 1.0, must be > 0).
+  `recall` re-ranks the nearest `max(4k, 16)` items by similarity weighted by
+  importance; a higher importance always ranks an item higher, including for
+  the euclidean and dot metrics, where similarity is negative. Memories that
+  never set an importance or a ttl skip the re-rank and recall exactly as
+  before, at the same speed. Hits gain
+  `.score` (the ranking key) and `.importance`; `.similarity` stays the raw
+  value. `match` and `seen` ignore importance: dedup compares raw closeness.
+- **TTL.** `add(..., ttl=)` and `add_many(..., ttl=)` take a lifetime in
+  seconds. Expired items stop appearing in `recall` and `match` and are deleted
+  from the store when a query meets them.
+- **`WorkingMemory.stats()`**: item count, adds, recalls, expired purges, and
+  latency summaries.
+
+### Changed
+
+- Recall hits now carry two extra keys, `score` and `importance`. Code that
+  checks the exact key set of a hit needs updating.
+
 
 ### Changed
 
