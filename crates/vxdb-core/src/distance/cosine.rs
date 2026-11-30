@@ -29,11 +29,9 @@ pub(crate) fn cosine_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut adot = [0.0f32; LANES];
     let mut anorm_a = [0.0f32; LANES];
     let mut anorm_b = [0.0f32; LANES];
-    let mut ca = a.chunks_exact(LANES);
-    let mut cb = b.chunks_exact(LANES);
-    for (x, y) in ca.by_ref().zip(cb.by_ref()) {
-        let x: &[f32; LANES] = x.try_into().unwrap();
-        let y: &[f32; LANES] = y.try_into().unwrap();
+    let (ca, ra) = a.as_chunks::<LANES>();
+    let (cb, rb) = b.as_chunks::<LANES>();
+    for (x, y) in ca.iter().zip(cb) {
         for j in 0..LANES {
             adot[j] += x[j] * y[j];
             anorm_a[j] += x[j] * x[j];
@@ -43,7 +41,7 @@ pub(crate) fn cosine_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut dot: f32 = adot.iter().sum();
     let mut norm_a: f32 = anorm_a.iter().sum();
     let mut norm_b: f32 = anorm_b.iter().sum();
-    for (x, y) in ca.remainder().iter().zip(cb.remainder()) {
+    for (x, y) in ra.iter().zip(rb) {
         dot += x * y;
         norm_a += x * x;
         norm_b += y * y;
