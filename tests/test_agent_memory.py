@@ -79,7 +79,7 @@ def test_recall_hits_are_dicts(wm):
     hit = wm.recall("apple", k=1)[0]
     assert isinstance(hit, Recall)
     assert isinstance(hit, dict)
-    assert set(hit) == {"id", "text", "similarity", "metadata"}
+    assert set(hit) == {"id", "text", "similarity", "metadata", "score", "importance"}
     assert hit.id == "0"
 
 
@@ -234,3 +234,133 @@ def test_timing_summary_populated(wm):
         assert summary[key]["count"] >= 1
         assert summary[key]["p50_us"] > 0
         assert set(summary[key]) == {"count", "p50_us", "p99_us", "mean_us", "max_us"}
+
+
+# -- importance / ttl / stats -----------------------------------------------
+
+
+class FakeClock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def test_ttl_expiry_and_lazy_purge():
+    clk = FakeClock()
+    m = WorkingMemory(embed, clock=clk)
+    m.add("apple", ttl=10)
+    m.add("banana")
+    clk.t += 5
+    assert m.recall("apple", k=2)[0].text == "apple"
+    clk.t += 6  # apple is now expired
+    assert all(h.text != "apple" for h in m.recall("apple", k=2))
+    assert m.stats()["expired_purged"] == 1
+    assert len(m) == 1  # purged from the store, not just hidden
+    m.close()
+
+
+def test_importance_orders_equally_similar_items(wm):
+    # "apple" and "banana" are equally similar to the query "apple banana".
+    wm.add("apple", importance=0.2)
+    wm.add("banana", importance=1.0)
+    hits = wm.recall("apple banana", k=2)
+    assert hits[0].text == "banana", "higher importance wins the tie"
+    assert hits[0].score > hits[1].score
+    assert hits[0].importance == 1.0
+    assert hits[0].similarity == pytest.approx(hits[1].similarity, abs=1e-6), "raw similarity untouched"
+
+
+def test_importance_helps_with_negative_similarity():
+    # Euclidean similarity is a negated distance, so always <= 0. Importance must
+    # still promote an item, not push it down.
+    m = scratch(embed, metric="euclidean")
+    m.add("apple", importance=1.0)
+    m.add("banana", importance=5.0)
+    hits = m.recall("apple banana", k=2)
+    assert hits[0].similarity < 0 and hits[0].text == "banana"
+    m.close()
+
+
+def test_add_many_importances_and_ttl():
+    clk = FakeClock()
+    m = WorkingMemory(embed, clock=clk)
+    m.add_many(["apple", "banana"], importances=[0.5, 2.0], ttl=10)
+    assert m.recall("apple banana", k=1)[0].text == "banana"
+    clk.t += 11
+    assert m.recall("apple banana", k=2) == []
+    m.close()
+
+
+def test_bad_importance_or_ttl_raises(wm):
+    with pytest.raises(ValueError):
+        wm.add("apple", importance=0)
+    with pytest.raises(ValueError):
+        wm.add("apple", ttl=0)
+    with pytest.raises(ValueError):
+        wm.add_many(["apple", "banana"], importances=[1.0])
+
+
+def test_wm_metadata_is_hidden_from_users(wm):
+    wm.add("apple", metadata={"mine": 1}, importance=0.7, ttl=60)
+    hit = wm.recall("apple", k=1)[0]
+    assert hit.metadata == {"mine": 1}
+    assert hit.importance == 0.7
+
+
+def test_where_filter_still_sees_user_metadata(wm):
+    wm.add("apple", metadata={"kind": "fruit"}, importance=3.0, ttl=60)
+    wm.add("apple apple", metadata={"kind": "pie"})
+    assert [h.text for h in wm.recall("apple", k=5, where={"kind": {"$eq": "fruit"}})] == ["apple"]
+
+
+def test_match_skips_expired():
+    clk = FakeClock()
+    m = WorkingMemory(embed, clock=clk)
+    m.add("apple", ttl=5)
+    assert m.seen("apple", threshold=0.9)
+    clk.t += 6
+    assert not m.seen("apple", threshold=0.9)
+    m.close()
+
+
+def test_stats_counters(wm):
+    wm.add("apple")
+    wm.add_many(["banana", "cherry"])
+    wm.recall("apple", k=1)
+    wm.recall("cherry", k=1)
+    s = wm.stats()
+    assert {k: s[k] for k in ("items", "adds", "recalls", "expired_purged")} == {
+        "items": 3,
+        "adds": 3,
+        "recalls": 2,
+        "expired_purged": 0,
+    }
+    assert s["timing"]["query_us"]["count"] == 2
+
+
+class _CountingCollection:
+    """Wraps the engine collection and records each query's top_k."""
+
+    def __init__(self, col):
+        self._col, self.top_ks = col, []
+
+    def query(self, **kw):
+        self.top_ks.append(kw["top_k"])
+        return self._col.query(**kw)
+
+    def __getattr__(self, name):
+        return getattr(self._col, name)
+
+
+def test_plain_memories_fetch_exactly_k(wm):
+    # No importance or ttl in use: recall and match pay nothing extra.
+    wm.add_many(["apple", "banana", "cherry"])
+    wm._col = spy = _CountingCollection(wm._col)
+    wm.recall("apple", k=2)
+    wm.match("apple")
+    assert spy.top_ks == [2, 1]
+    wm.add("tax", importance=2.0)  # first weighted item switches on re-ranking
+    wm.recall("apple", k=2)
+    assert spy.top_ks[-1] == 16

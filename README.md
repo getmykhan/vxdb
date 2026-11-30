@@ -70,6 +70,8 @@ wm.close()          # drop it
 
 `WorkingMemory` is also a context manager: `with scratch(embed) as wm:` closes on exit. Hits carry `.text`, `.similarity`, `.metadata`, and `.id`, with `similarity` normalized so higher is better (the raw `query` API returns distance). `len(wm)` counts stored items, and `add_many(texts)` batches writes through a single embedding call.
 
+Pass `importance=` to rank an item above equally relevant ones and `ttl=` (seconds) to let it expire; see [Importance and TTL](#importance-and-ttl). `stats()` reports item count, adds, recalls, expired purges, and latency.
+
 ### Tool integration
 
 Register `remember` and `recall` as tools; the model decides what to store. The `seen` check rejects near-duplicates:
@@ -81,11 +83,17 @@ from vxdb.agent import scratch
 wm = scratch(embed)  # ephemeral scratchpad for this run
 
 @function_tool
-def remember(fact: str) -> str:
-    """Save one durable fact, preference, or constraint."""
+def remember(fact: str, importance: float = 1.0, ttl_seconds: float | None = None) -> str:
+    """Save one fact, preference, constraint, or piece of temporary state.
+
+    Args:
+        fact: The text to store.
+        importance: 0.5 background, 1 note, 2 user decision or constraint, 3 hard rule.
+        ttl_seconds: Only for temporary state, such as a running build. Omit for facts and rules.
+    """
     if wm.seen(fact, threshold=0.9):  # loop guard: near-duplicates are rejected
         return "already known"
-    wm.add(fact)
+    wm.add(fact, importance=importance, ttl=ttl_seconds)
     return "stored"
 
 @function_tool
@@ -105,6 +113,23 @@ agent = Agent(
 ```
 
 Each `remember` call costs microseconds of store time on top of the embedding call.
+
+### Importance and TTL
+
+`importance` weights an item at recall: an item at 2.0 outranks an equally relevant item at 1.0. Use one scale across the agent:
+
+| importance | for | example |
+|---|---|---|
+| 0.5 | background | "the repo uses tabs" |
+| 1.0 (default) | notes and observations | "the test suite takes 40 s" |
+| 2.0 | user decisions and constraints | "use Postgres, not SQLite" |
+| 3.0 | hard rules | "never deploy on Fridays" |
+
+Higher values let an item outrank more relevant ones, so stay within this range.
+
+`ttl` (seconds) is for state that goes stale: a running build, a pending review, the file being edited. Set it to how long the state stays true. Facts, decisions, and rules get no `ttl`.
+
+When the model writes memories, put the scale in the tool's argument descriptions, as in the `remember` tool above.
 
 ### Loop guards
 
@@ -356,17 +381,18 @@ from vxdb.agent import scratch
 
 wm = scratch(embed)  # embed: EmbeddingFunction or callable list[str] -> list[list[float]]
 
-wm.add(text, metadata=None, *, id=None)           # embed + store one item; returns its id
-wm.add_many(texts, metadatas=None, *, ids=None)   # batch add; one embedding call
-wm.recall(query, k=5, *, where=None)              # top-k hits, best first
+wm.add(text, metadata=None, *, id=None, importance=1.0, ttl=None)  # embed + store one item; returns its id
+wm.add_many(texts, metadatas=None, *, ids=None, importances=None, ttl=None)  # batch add; one embedding call
+wm.recall(query, k=5, *, where=None)              # top-k by similarity weighted by importance
 wm.match(text, threshold=0.85, *, where=None)     # closest hit above threshold, or None
 wm.seen(text, threshold=0.85)                     # True if match() finds one
 wm.timing_summary()                               # live latency: embed vs store, p50/p99
+wm.stats()                                        # items, adds, recalls, expired_purged, timing
 len(wm)                                           # items currently stored
 wm.close()                                        # drop the scratchpad (idempotent)
 ```
 
-`WorkingMemory` is a context manager: `with scratch(embed) as wm:` closes on exit. Recall hits expose `.text`, `.similarity` (higher is better), `.metadata`, and `.id`, and are plain dicts underneath, so they serialize to JSON as-is. `where=` takes the same filter operators as `collection.query`.
+`WorkingMemory` is a context manager: `with scratch(embed) as wm:` closes on exit. Recall hits expose `.text`, `.similarity` (higher is better), `.score` (similarity weighted by importance, the ranking key), `.importance`, `.metadata`, and `.id`, and are plain dicts underneath, so they serialize to JSON as-is. `where=` takes the same filter operators as `collection.query`.
 
 ### Python (Embedded)
 
