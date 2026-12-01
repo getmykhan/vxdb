@@ -30,4 +30,8 @@ pub trait VectorIndex: Send + Sync {
         self.len() == 0
     }
     fn contains(&self, id: &str) -> bool;
+
+    /// A record's metadata by id, without copying its vector. `None` for ids
+    /// that are absent or deleted.
+    fn metadata(&self, id: &str) -> Option<&Metadata>;
 }

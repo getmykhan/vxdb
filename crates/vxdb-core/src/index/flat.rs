@@ -118,6 +118,10 @@ impl VectorIndex for FlatIndex {
     fn contains(&self, id: &str) -> bool {
         self.id_to_idx.contains_key(id)
     }
+
+    fn metadata(&self, id: &str) -> Option<&Metadata> {
+        self.id_to_idx.get(id).map(|&i| &self.metadata[i])
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +131,21 @@ mod tests {
 
     fn make_index() -> FlatIndex {
         FlatIndex::new(3, Metric::Cosine)
+    }
+
+    #[test]
+    fn test_metadata_by_id() {
+        let mut idx = make_index();
+        idx.insert(
+            "a".into(),
+            vec![1.0, 0.0, 0.0],
+            HashMap::from([("k".into(), serde_json::json!("v"))]),
+        )
+        .unwrap();
+        assert_eq!(idx.metadata("a").expect("present")["k"], "v");
+        assert!(idx.metadata("missing").is_none());
+        idx.delete("a").unwrap();
+        assert!(idx.metadata("a").is_none());
     }
 
     #[test]

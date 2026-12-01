@@ -472,3 +472,24 @@ def test_concurrent_queries_scale_across_threads():
     threaded = time.perf_counter() - t0
 
     assert threaded < serial / 1.6, f"expected query parallelism; serial={serial:.3f}s threaded={threaded:.3f}s"
+
+
+@pytest.mark.parametrize("index", ["flat", "hnsw"])
+def test_keyword_and_hybrid_hits_carry_their_metadata(index):
+    # 0.6.0 fetched metadata with a zero-vector HNSW search that never reached
+    # some nodes, so those keyword hits came back with empty metadata.
+    coll = vxdb.Database().create_collection("docs", dimension=8, index=index)
+    n = 600
+    coll.upsert(
+        [f"d{i}" for i in range(n)],
+        [[float((i * 7 + j * 13) % 17) - 8.0 for j in range(8)] for i in range(n)],
+        [{"n": i} for i in range(n)],
+        [f"note {i} topic{i % 9}" for i in range(n)],
+    )
+    for hits in (
+        coll.keyword_search("topic3", top_k=60),
+        coll.hybrid_query([float(j) for j in range(8)], "topic3", top_k=60),
+    ):
+        assert hits
+        for h in hits:
+            assert h["metadata"] == {"n": int(h["id"][1:])}, h["id"]

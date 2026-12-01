@@ -437,6 +437,10 @@ impl VectorIndex for HnswIndex {
     fn contains(&self, id: &str) -> bool {
         self.id_to_idx.contains_key(id)
     }
+
+    fn metadata(&self, id: &str) -> Option<&Metadata> {
+        self.id_to_idx.get(id).map(|&i| &self.nodes[i].metadata)
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +467,24 @@ mod tests {
         let results = idx.search(&[1.0, 0.0, 0.0], 2).unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].id, "a");
+    }
+
+    #[test]
+    fn test_metadata_by_id() {
+        let mut idx = make_hnsw(3);
+        idx.insert(
+            "a".into(),
+            vec![1.0, 0.0, 0.0],
+            HashMap::from([("k".into(), serde_json::json!("v"))]),
+        )
+        .unwrap();
+        assert_eq!(idx.metadata("a").expect("present")["k"], "v");
+        assert!(idx.metadata("missing").is_none());
+        idx.delete("a").unwrap();
+        assert!(
+            idx.metadata("a").is_none(),
+            "soft-deleted ids are invisible"
+        );
     }
 
     #[test]
