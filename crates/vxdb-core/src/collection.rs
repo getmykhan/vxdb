@@ -11,6 +11,7 @@ use crate::hybrid::{self, Bm25Index};
 use crate::index::flat::FlatIndex;
 use crate::index::hnsw::{HnswConfig, HnswIndex};
 use crate::index::VectorIndex;
+use crate::storage::mmap::open_lock;
 use crate::storage::persistent::PersistentStorage;
 use crate::storage::wal::{WalEntry, WriteAheadLog};
 use crate::types::{CollectionConfig, DistanceMetricKind, IndexKind, Metadata, SearchResult, VectorData};
@@ -38,12 +39,18 @@ impl Collection {
     }
 
     /// Create a new persistent collection, writing config to disk.
+    ///
+    /// Another process may create the same collection at the same moment. The
+    /// creator holds the append lock, and config.json lands last, so a second
+    /// creator finds it and stops instead of truncating live vectors.
     pub fn create_persistent(config: CollectionConfig, path: &Path) -> VexResult<Self> {
         fs::create_dir_all(path)?;
-        let config_json = serde_json::to_string_pretty(&config)?;
-        fs::write(path.join("config.json"), config_json)?;
+        let lock = open_lock(&path.join("vectors.vex"))?;
+        lock.lock()?;
+        let storage = Self::create_files(&config, path);
+        lock.unlock()?;
+        let storage = storage?;
 
-        let storage = PersistentStorage::create(path, config.dimension)?;
         let index = Self::make_index(&config);
         Ok(Self {
             config,
@@ -52,6 +59,21 @@ impl Collection {
             storage: Some(storage),
             mem_documents: HashMap::new(),
         })
+    }
+
+    /// Call with the append lock held. A missing config.json means no process
+    /// has opened this collection, so recreating the other files is safe.
+    fn create_files(config: &CollectionConfig, path: &Path) -> VexResult<PersistentStorage> {
+        let config_path = path.join("config.json");
+        if config_path.exists() {
+            return Err(VexError::CollectionAlreadyExists(config.name.clone()));
+        }
+        let storage = PersistentStorage::create(path, config.dimension)?;
+        // Write then rename, so Database::open never reads half a config.
+        let tmp = path.join("config.json.tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(config)?)?;
+        fs::rename(&tmp, &config_path)?;
+        Ok(storage)
     }
 
     /// Open an existing persistent collection from disk, reloading all data.
@@ -367,7 +389,11 @@ impl Database {
                             .with_metric(parse_metric_str(metric))
                             .with_index(parse_index_str(index_kind));
                         let coll_path = collections_dir.join(name);
-                        let coll = Collection::create_persistent(config, &coll_path)?;
+                        // Another process may finish creating it while we scan.
+                        let coll = match Collection::create_persistent(config, &coll_path) {
+                            Err(VexError::CollectionAlreadyExists(_)) => Collection::open(&coll_path)?,
+                            other => other?,
+                        };
                         collections.insert(name.clone(), RwLock::new(coll));
                     }
                 }
@@ -945,6 +971,28 @@ mod tests {
             assert_eq!(results[0].id, "a");
             assert_eq!(results[0].metadata["color"], "red");
         }
+    }
+
+    #[test]
+    fn test_second_handle_cannot_recreate_a_live_collection() {
+        // Two handles = two processes. `late` opened before `early` created
+        // "docs", so its own map has no "docs" and it tries to create it again.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("testdb");
+        let early = Database::open(&db_path).unwrap();
+        let late = Database::open(&db_path).unwrap();
+
+        early.create_collection(sample_config("docs")).unwrap();
+        early
+            .with_collection_mut("docs", |c| c.upsert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new()))
+            .unwrap();
+
+        let again = late.create_collection(sample_config("docs"));
+        assert!(matches!(again, Err(VexError::CollectionAlreadyExists(_))));
+
+        let db = Database::open(&db_path).unwrap();
+        let hits = db.with_collection("docs", |c| c.query(&[1.0, 0.0, 0.0], 1)).unwrap();
+        assert_eq!(hits[0].id, "a");
     }
 
     #[test]

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Affects: Both
+Affects: Both (BM25 index, hybrid and HNSW ties), Database (shared stores)
 
 ### Fixed
 
@@ -30,6 +30,20 @@ Affects: Both
   the inserts and the CPU's distance kernel, so machines with different SIMD
   support can still build different graphs. Recall is unchanged (0.80 at 20k
   vectors).
+- **Processes that share a store no longer corrupt it.** Each process appended
+  vectors at the count it read when it opened the store, so parallel writers
+  overwrote each other's slots, and a stale count could shrink the file under
+  another process (SIGBUS). Appends now hold a lock file, `vectors.vex.lock`,
+  and start from the count on disk. In Docker, 8 processes writing one store
+  for 5 rounds lost 11 to 42 writes per trial on 0.6.0 and all 400 new vectors
+  came back under the wrong id. Now no write is lost and every vector returns
+  its own id. Processes that open the store while others write no longer fail
+  with "file truncated" or a panic. Tested on Linux and macOS; the Windows lock
+  path is untested. Building from source now needs Rust 1.89.
+- **Two processes creating the same collection no longer wipe it.** The second
+  `create_collection` truncated the vectors file the first had already written
+  to. It now raises `ValueError` (collection already exists); reopen the
+  `Database` to get the collection.
 
 ### Changed
 

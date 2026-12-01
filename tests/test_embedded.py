@@ -493,3 +493,50 @@ def test_keyword_and_hybrid_hits_carry_their_metadata(index):
         assert hits
         for h in hits:
             assert h["metadata"] == {"n": int(h["id"][1:])}, h["id"]
+
+
+# Agent hooks and parallel sessions write one store from many processes at once.
+_WRITER = """
+import random, sys, vxdb
+path, tag, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+db = vxdb.Database(path=path)
+if "c" not in db.list_collections():
+    try:
+        db.create_collection("c", dimension=16)
+    except ValueError:  # another process created it first
+        db = vxdb.Database(path=path)
+col = db.get_collection("c")
+for i in range(n):
+    r = random.Random(f"{tag}_{i}")
+    col.upsert([f"{tag}_{i}"], [[r.gauss(0, 1) for _ in range(16)]])
+"""
+
+
+def _run_writers(path, procs, per):
+    ps = [subprocess.Popen([sys.executable, "-c", _WRITER, path, f"p{p}", str(per)]) for p in range(procs)]
+    assert [p.wait() for p in ps] == [0] * procs
+
+
+def _assert_every_vector(path, procs, per):
+    import random
+
+    col = vxdb.Database(path=path).get_collection("c")
+    assert col.count() == procs * per
+    for p in range(procs):
+        for i in range(per):
+            r = random.Random(f"p{p}_{i}")
+            assert col.query([r.gauss(0, 1) for _ in range(16)], top_k=1)[0]["id"] == f"p{p}_{i}"
+
+
+def test_concurrent_writer_processes_keep_every_vector(tmp_path):
+    path = str(tmp_path / "db")
+    vxdb.Database(path=path).create_collection("c", dimension=16)
+    _run_writers(path, procs=6, per=20)
+    _assert_every_vector(path, procs=6, per=20)
+
+
+def test_concurrent_first_runs_create_one_collection(tmp_path):
+    # Every process finds no collection and races to create it.
+    path = str(tmp_path / "db")
+    _run_writers(path, procs=6, per=20)
+    _assert_every_vector(path, procs=6, per=20)
