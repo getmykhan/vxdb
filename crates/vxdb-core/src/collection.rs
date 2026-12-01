@@ -234,53 +234,34 @@ impl Collection {
 
         let fused = hybrid::reciprocal_rank_fusion(&vector_results, &keyword_results, top_k, 60, alpha);
 
-        let all_results = self.index.search(vector, fetch_k.max(self.index.len()))?;
-        let meta_map: HashMap<String, Metadata> = all_results
-            .into_iter()
-            .map(|r| (r.id, r.metadata))
-            .collect();
-
         let mut results: Vec<SearchResult> = fused
             .into_iter()
-            .map(|(id, score)| SearchResult {
-                metadata: meta_map.get(&id).cloned().unwrap_or_default(),
-                id,
-                score,
-                document: None,
-            })
+            .map(|(id, score)| self.hit(id, score))
             .collect();
-
         self.attach_documents(&mut results)?;
         Ok(results)
     }
 
     pub fn keyword_search(&self, query: &str, top_k: usize) -> VexResult<Vec<SearchResult>> {
-        let results = self.text_index.search(query, top_k);
-
-        let all_results = if !results.is_empty() {
-            let dim = self.config.dimension;
-            let dummy = vec![0.0f32; dim];
-            self.index.search(&dummy, self.index.len()).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let meta_map: HashMap<String, Metadata> = all_results
+        let mut out: Vec<SearchResult> = self
+            .text_index
+            .search(query, top_k)
             .into_iter()
-            .map(|r| (r.id, r.metadata))
+            .map(|(id, score)| self.hit(id, score as f32))
             .collect();
-
-        let mut out: Vec<SearchResult> = results
-            .into_iter()
-            .map(|(id, score)| SearchResult {
-                metadata: meta_map.get(&id).cloned().unwrap_or_default(),
-                id,
-                score: score as f32,
-                document: None,
-            })
-            .collect();
-
         self.attach_documents(&mut out)?;
         Ok(out)
+    }
+
+    /// A result for `id` with its metadata looked up by id, so keyword and
+    /// hybrid hits cost one lookup each instead of a scan of every vector.
+    fn hit(&self, id: String, score: f32) -> SearchResult {
+        SearchResult {
+            metadata: self.index.metadata(&id).cloned().unwrap_or_default(),
+            id,
+            score,
+            document: None,
+        }
     }
 
     /// Fetch document text for the given ids: from SQLite in persistent mode,
@@ -1194,6 +1175,37 @@ mod tests {
             let db = Database::open(&db_path).unwrap();
             let results = db.with_collection("docs", |c| c.query(&[1.0, 0.0, 0.0], 1)).unwrap();
             assert_eq!(results[0].document.as_deref(), Some("persisted document text"));
+        }
+    }
+
+    #[test]
+    fn test_keyword_and_hybrid_hits_carry_their_metadata() {
+        for kind in [IndexKind::Flat, IndexKind::Hnsw] {
+            let db = make_db();
+            db.create_collection(CollectionConfig::new("docs", 8).with_index(kind)).unwrap();
+            let n = 600;
+            db.with_collection_mut("docs", |c| {
+                c.upsert_batch_with_docs(
+                    (0..n).map(|i| format!("d{i}")).collect(),
+                    (0..n).map(|i| (0..8).map(|j| ((i * 7 + j * 13) % 17) as f32 - 8.0).collect()).collect(),
+                    (0..n).map(|i| HashMap::from([("n".to_string(), serde_json::json!(i))])).collect(),
+                    (0..n).map(|i| format!("note {i} topic{}", i % 9)).collect(),
+                )
+            })
+            .unwrap();
+            db.with_collection_mut("docs", |c| c.delete("d3")).unwrap();
+
+            let check = |hits: &[SearchResult]| {
+                assert!(!hits.is_empty());
+                for h in hits {
+                    assert_ne!(h.id, "d3", "{kind:?}: deleted id came back");
+                    let n: usize = h.id[1..].parse().unwrap();
+                    assert_eq!(h.metadata.get("n"), Some(&serde_json::json!(n)), "{kind:?}: {}", h.id);
+                }
+            };
+            check(&db.with_collection("docs", |c| c.keyword_search("topic3", 60)).unwrap());
+            let q: Vec<f32> = (0..8).map(|j| j as f32).collect();
+            check(&db.with_collection("docs", |c| c.hybrid_query(&q, "topic3", 60, 0.5)).unwrap());
         }
     }
 }

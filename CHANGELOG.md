@@ -5,6 +5,26 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Database
+
+### Fixed
+
+- **Keyword and hybrid search no longer scan every vector.** `keyword_search`
+  and `hybrid_query` searched the whole collection just to look up metadata
+  for the few results they return. They now fetch each result's metadata by
+  id. Medians of 30 queries from one Docker run, dim 384: at 300k vectors
+  (flat index), `keyword_search` went from 139 ms to 0.35 ms and
+  `hybrid_query` from 262 ms to 17 ms, about the cost of the vector search
+  inside it. On a 100k HNSW collection, hybrid went from 136 ms to 1.8 ms.
+  Full keyword results match 0.6.0 id for id and score for score, and the
+  hybrid fusion code is unchanged.
+- **Keyword and hybrid hits on HNSW collections could return empty metadata.**
+  The old scan searched the HNSW graph with an all-zeros vector, which never
+  reaches some nodes, so hits on those nodes came back with `{}`. Every hit now
+  carries its own metadata.
+
 ## [0.6.0] - 2026-11-30
 
 Affects: Agent
