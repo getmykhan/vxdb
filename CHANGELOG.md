@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Affects: Both (BM25 index, hybrid and HNSW ties), Database (shared stores)
+Affects: Both (BM25 index, hybrid and HNSW ties), Database (shared stores, re-created collections)
 
 ### Fixed
 
@@ -44,6 +44,13 @@ Affects: Both (BM25 index, hybrid and HNSW ties), Database (shared stores)
   `create_collection` truncated the vectors file the first had already written
   to. It now raises `ValueError` (collection already exists); reopen the
   `Database` to get the collection.
+- **A deleted and re-created collection keeps its data across a reopen.**
+  `Database(path=...)` logs each `create_collection` and `delete_collection`
+  and replays the log on the next open. Replay ran every entry, so after
+  create, delete, create, the old delete removed the new collection's files
+  and the store came back empty (0 of 100 rows in Docker, on 0.6.0). Replay now
+  applies only the last create or delete per collection. Stores written by
+  0.6.0 that still hold such a log open with their data intact.
 
 ### Changed
 
