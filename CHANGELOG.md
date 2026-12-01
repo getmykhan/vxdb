@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Affects: Database
-
 ### Fixed
+
+Affects: Database
 
 - **Keyword and hybrid search no longer scan every vector.** `keyword_search`
   and `hybrid_query` searched the whole collection just to look up metadata
@@ -24,6 +24,13 @@ Affects: Database
   The old scan searched the HNSW graph with an all-zeros vector, which never
   reaches some nodes, so hits on those nodes came back with `{}`. Every hit now
   carries its own metadata.
+
+### Changed
+
+Affects: Both (docs)
+
+- The logo is back to the monoline vxdb lettering, without the vx ligature
+  mark. The favicon shows the lettering's "vx" on an ink tile.
 
 ## [0.6.0] - 2026-11-30
 
