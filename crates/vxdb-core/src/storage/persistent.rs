@@ -137,9 +137,12 @@ impl PersistentStorage {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| VexError::Internal(e.to_string()))?;
 
+        // Map once, after the SELECT: a writer appends each vector before it
+        // inserts the row, so this mapping covers every row just read.
+        let mmap = self.vectors.map()?;
         let mut entries = Vec::new();
         for (id, vector_idx, meta_json, document) in rows {
-            let vector = self.vectors.get(vector_idx as usize)?;
+            let vector = self.vectors.read(&mmap, vector_idx as usize)?;
             let metadata: Metadata = serde_json::from_str(&meta_json)?;
             entries.push((id, vector, metadata, document));
         }

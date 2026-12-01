@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use memmap2::{Mmap, MmapMut};
@@ -16,6 +16,9 @@ pub struct MmapVectorStorage {
     dimension: usize,
     count: usize,
     file: File,
+    /// Sidecar `vectors.vex.lock`. Appends hold it so processes sharing a
+    /// store never write into the same slot.
+    lock: File,
 }
 
 impl MmapVectorStorage {
@@ -43,13 +46,33 @@ impl MmapVectorStorage {
             dimension,
             count: 0,
             file,
+            lock: open_lock(path)?,
         })
     }
 
     pub fn open(path: &Path) -> VexResult<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let lock = open_lock(path)?;
 
-        let mmap = unsafe { Mmap::map(&file)? };
+        // Map and read the header under the append lock. The mapping shares the
+        // header with the file, so an append between the two would show a count
+        // past the end of this mapping and fail a healthy file as truncated.
+        lock.lock_shared()?;
+        let header = Self::read_header(&file);
+        lock.unlock()?;
+        let (dimension, count) = header?;
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            dimension,
+            count,
+            file,
+            lock,
+        })
+    }
+
+    fn read_header(file: &File) -> VexResult<(usize, usize)> {
+        let mmap = unsafe { Mmap::map(file)? };
         if mmap.len() < HEADER_SIZE {
             return Err(VexError::Internal("file too small for header".into()));
         }
@@ -64,13 +87,7 @@ impl MmapVectorStorage {
         if mmap.len() < expected_size {
             return Err(VexError::Internal("file truncated".into()));
         }
-
-        Ok(Self {
-            path: path.to_path_buf(),
-            dimension,
-            count,
-            file,
-        })
+        Ok((dimension, count))
     }
 
     fn vector_byte_size(&self) -> usize {
@@ -82,66 +99,48 @@ impl MmapVectorStorage {
     }
 
     pub fn append(&mut self, vector: &[f32]) -> VexResult<usize> {
-        if vector.len() != self.dimension {
-            return Err(VexError::DimensionMismatch {
-                expected: self.dimension,
-                got: vector.len(),
-            });
-        }
-
-        let byte_data: &[u8] = unsafe {
-            std::slice::from_raw_parts(
-                vector.as_ptr() as *const u8,
-                std::mem::size_of_val(vector),
-            )
-        };
-
-        // Seek to end and write
-        let offset = self.vector_offset(self.count);
-        self.file
-            .set_len(offset as u64 + byte_data.len() as u64)?;
-
-        let mut mmap = unsafe { MmapMut::map_mut(&self.file)? };
-        mmap[offset..offset + byte_data.len()].copy_from_slice(byte_data);
-
-        self.count += 1;
-
-        // Update count in header
-        mmap[8..12].copy_from_slice(&(self.count as u32).to_le_bytes());
-        mmap.flush()?;
-
-        Ok(self.count - 1)
+        Ok(self.append_batch(&[vector.to_vec()])?[0])
     }
 
     pub fn append_batch(&mut self, vectors: &[Vec<f32>]) -> VexResult<Vec<usize>> {
         if vectors.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(v) = vectors.iter().find(|v| v.len() != self.dimension) {
+            return Err(VexError::DimensionMismatch {
+                expected: self.dimension,
+                got: v.len(),
+            });
+        }
 
+        // Another process may have appended since this handle opened: start from
+        // the on-disk count, under the lock, so slots are never reused and the
+        // file only grows (shrinking it under a reader's mapping is SIGBUS).
+        self.lock.lock()?;
+        let result = self.disk_count().and_then(|count| {
+            self.count = count;
+            self.append_locked(vectors)
+        });
+        self.lock.unlock()?;
+        result
+    }
+
+    fn append_locked(&mut self, vectors: &[Vec<f32>]) -> VexResult<Vec<usize>> {
         let vbs = self.vector_byte_size();
-        let total_new_bytes = vectors.len() * vbs;
         let start_offset = self.vector_offset(self.count);
 
         self.file
-            .set_len((start_offset + total_new_bytes) as u64)?;
+            .set_len((start_offset + vectors.len() * vbs) as u64)?;
         let mut mmap = unsafe { MmapMut::map_mut(&self.file)? };
 
-        let mut indices = Vec::with_capacity(vectors.len());
         for (i, v) in vectors.iter().enumerate() {
-            if v.len() != self.dimension {
-                return Err(VexError::DimensionMismatch {
-                    expected: self.dimension,
-                    got: v.len(),
-                });
-            }
-            let byte_data: &[u8] = unsafe {
-                std::slice::from_raw_parts(v.as_ptr() as *const u8, vbs)
-            };
+            let byte_data: &[u8] =
+                unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, vbs) };
             let off = start_offset + i * vbs;
             mmap[off..off + vbs].copy_from_slice(byte_data);
-            indices.push(self.count + i);
         }
 
+        let indices = (self.count..self.count + vectors.len()).collect();
         self.count += vectors.len();
         mmap[8..12].copy_from_slice(&(self.count as u32).to_le_bytes());
         mmap.flush()?;
@@ -149,27 +148,42 @@ impl MmapVectorStorage {
         Ok(indices)
     }
 
-    pub fn get(&self, index: usize) -> VexResult<Vec<f32>> {
-        if index >= self.count {
+    fn disk_count(&self) -> VexResult<usize> {
+        let mut header = [0u8; HEADER_SIZE];
+        let mut f = &self.file;
+        f.seek(SeekFrom::Start(0))?;
+        f.read_exact(&mut header)?;
+        Ok(u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize)
+    }
+
+    /// Map the whole file once; pair with [`Self::read`] to load many vectors.
+    pub fn map(&self) -> VexResult<Mmap> {
+        Ok(unsafe { Mmap::map(&self.file)? })
+    }
+
+    /// Read one vector from a mapping. Bounds come from the mapped header, not
+    /// the count cached at open, so rows another process appended later load too.
+    pub fn read(&self, mmap: &Mmap, index: usize) -> VexResult<Vec<f32>> {
+        let count = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
+        let offset = self.vector_offset(index);
+        let byte_len = self.vector_byte_size();
+        if index >= count || offset + byte_len > mmap.len() {
             return Err(VexError::Internal(format!(
                 "vector index {} out of bounds (count={})",
-                index, self.count
+                index, count
             )));
         }
 
-        let mmap = unsafe { Mmap::map(&self.file)? };
-        let offset = self.vector_offset(index);
-        let byte_len = self.vector_byte_size();
-        let bytes = &mmap[offset..offset + byte_len];
-
-        let floats: Vec<f32> = bytes
+        Ok(mmap[offset..offset + byte_len]
             .as_chunks::<4>()
             .0
             .iter()
             .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect();
+            .collect())
+    }
 
-        Ok(floats)
+    pub fn get(&self, index: usize) -> VexResult<Vec<f32>> {
+        self.read(&self.map()?, index)
     }
 
     pub fn count(&self) -> usize {
@@ -183,6 +197,18 @@ impl MmapVectorStorage {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Open (creating if needed) the lock file that sits next to `path`.
+pub(crate) fn open_lock(path: &Path) -> VexResult<File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PathBuf::from(name))?)
 }
 
 #[cfg(test)]
@@ -314,5 +340,24 @@ mod tests {
             let last = store.get(n - 1).unwrap();
             assert_eq!(last[0], ((n - 1) * dim) as f32);
         }
+    }
+
+    #[test]
+    fn test_two_handles_never_share_a_slot() {
+        // Two handles = two processes: both open at count 0, then interleave.
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("vectors.vex");
+        let mut a = MmapVectorStorage::create(&path, 2).unwrap();
+        let mut b = MmapVectorStorage::open(&path).unwrap();
+
+        let ia = a.append(&[1.0, 1.0]).unwrap();
+        let ib = b.append(&[2.0, 2.0]).unwrap();
+        let ia2 = a.append_batch(&[vec![3.0, 3.0], vec![4.0, 4.0]]).unwrap();
+
+        assert_eq!((ia, ib, ia2), (0, 1, vec![2, 3]));
+        // `a` reads `b`'s row even though it lies past a's count at open.
+        assert_eq!(a.get(ib).unwrap(), vec![2.0, 2.0]);
+        assert_eq!(b.get(3).unwrap(), vec![4.0, 4.0]);
+        assert_eq!(MmapVectorStorage::open(&path).unwrap().count(), 4);
     }
 }
