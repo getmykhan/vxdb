@@ -197,8 +197,10 @@ pub fn reciprocal_rank_fusion(
         *scores.entry(id.clone()).or_insert(0.0) += (1.0 - alpha) * rrf_score;
     }
 
+    // Equal fused scores are common (rank i in one list scores the same as
+    // rank i in the other at alpha 0.5), so ties break by id, not hash order.
     let mut fused: Vec<(String, f32)> = scores.into_iter().collect();
-    fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     fused.truncate(top_k);
     fused
 }
@@ -453,6 +455,17 @@ mod tests {
         // alpha=0.0: only keyword results matter
         let fused = reciprocal_rank_fusion(&vector_results, &keyword_results, 10, 60, 0.0);
         assert_eq!(fused[0].0, "kw_winner");
+    }
+
+    #[test]
+    fn test_rrf_ties_break_by_id() {
+        // v_i and k_i sit at the same rank in different lists, so each pair ties at alpha 0.5
+        let hit = |id: String| SearchResult { id, score: 0.0, metadata: HashMap::new(), document: None };
+        let vector_results: Vec<SearchResult> = (0..20).map(|i| hit(format!("v{i:02}"))).collect();
+        let keyword_results: Vec<(String, f64)> = (0..20).map(|i| (format!("k{i:02}"), 1.0)).collect();
+        let fused = reciprocal_rank_fusion(&vector_results, &keyword_results, 10, 60, 0.5);
+        let ids: Vec<&str> = fused.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["k00", "v00", "k01", "v01", "k02", "v02", "k03", "v03", "k04", "v04"]);
     }
 
     #[test]

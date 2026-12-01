@@ -1,7 +1,8 @@
 use std::collections::{BinaryHeap, HashMap};
 use std::cmp::Ordering;
 
-use rand::Rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 use crate::distance::Metric;
 use crate::error::{VexError, VexResult};
@@ -141,6 +142,8 @@ struct Node {
     neighbors: Vec<Vec<usize>>,
 }
 
+const LEVEL_SEED: u64 = 0x7678_6462; // "vxdb"
+
 pub struct HnswIndex {
     dimension: usize,
     metric: Metric,
@@ -151,6 +154,10 @@ pub struct HnswIndex {
     max_layer: usize,
     /// Reused across inserts on the (single-threaded) build path.
     scratch_visited: VisitedList,
+    /// Seeded so the same inserts in the same order build the same graph in
+    /// every process. The graph is rebuilt on open, and an unseeded RNG gave
+    /// each process different neighbors for the same query.
+    level_rng: StdRng,
 }
 
 impl HnswIndex {
@@ -164,12 +171,12 @@ impl HnswIndex {
             entry_point: None,
             max_layer: 0,
             scratch_visited: VisitedList::default(),
+            level_rng: StdRng::seed_from_u64(LEVEL_SEED),
         }
     }
 
-    fn random_level(&self) -> usize {
-        let mut rng = rand::thread_rng();
-        let r: f64 = rng.gen();
+    fn random_level(&mut self) -> usize {
+        let r: f64 = self.level_rng.gen();
         (-r.ln() * self.config.ml).floor() as usize
     }
 
@@ -513,6 +520,29 @@ mod tests {
 
         let results = idx.search(&[1.0, 0.0, 0.0], 5).unwrap();
         assert!(results.iter().all(|r| r.id != "a"));
+    }
+
+    #[test]
+    fn test_same_inserts_build_same_graph() {
+        // The graph is rebuilt on every open, so two builds from the same
+        // inserts must agree on levels and on every search result.
+        let mut rng = StdRng::seed_from_u64(9);
+        let data: Vec<Vec<f32>> = (0..2000).map(|_| (0..32).map(|_| rng.gen::<f32>()).collect()).collect();
+        let build = || {
+            let mut h = HnswIndex::new(32, Metric::Euclidean, HnswConfig::default());
+            for (i, v) in data.iter().enumerate() {
+                h.insert(format!("v{i}"), v.clone(), HashMap::new()).unwrap();
+            }
+            h
+        };
+        let (a, b) = (build(), build());
+        let levels = |h: &HnswIndex| h.nodes.iter().map(|n| n.neighbors.len()).collect::<Vec<_>>();
+        assert_eq!(levels(&a), levels(&b));
+        for _ in 0..50 {
+            let q: Vec<f32> = (0..32).map(|_| rng.gen::<f32>()).collect();
+            let hits = |h: &HnswIndex| h.search(&q, 10).unwrap().into_iter().map(|r| (r.id, r.score)).collect::<Vec<_>>();
+            assert_eq!(hits(&a), hits(&b));
+        }
     }
 
     #[test]
