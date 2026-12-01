@@ -1,1 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="10.613 9.613 127.307 28.773" width="142" height="32" role="img" aria-label="vxdb"><path d="M12 11L24 37L36 11M24 11L36 37" fill="none" stroke="#0a0a0a" stroke-width="2.773" stroke-linecap="round" stroke-linejoin="round"/><g transform="translate(49.867 2.333) scale(0.17333)" fill="none" stroke="#0a0a0a" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"><path d="M0 100L45 200L90 100"/><path d="M130 100L220 200M220 100L130 200"/><circle cx="310" cy="150" r="50"/><path d="M360 50V200"/><path d="M400 50V200"/><circle cx="450" cy="150" r="50"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="32" viewBox="-12 38 524 174" role="img" aria-label="vxdb">
+  <g fill="none" stroke="#0a0a0a" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 100 L45 200 L90 100"/>
+    <path d="M130 100 L220 200 M220 100 L130 200"/>
+    <circle cx="310" cy="150" r="50"/>
+    <path d="M360 50 L360 200"/>
+    <path d="M400 50 L400 200"/>
+    <circle cx="450" cy="150" r="50"/>
+  </g>
+</svg>
