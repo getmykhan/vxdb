@@ -7,12 +7,12 @@
   },
   "favicon": "/favicon.svg",
   "colors": {
-    "primary": "#6366F1",
-    "light": "#818CF8",
-    "dark": "#4F46E5",
+    "primary": "#111114",
+    "light": "#ECECEF",
+    "dark": "#26262B",
     "anchors": {
-      "from": "#6366F1",
-      "to": "#8B5CF6"
+      "from": "#111114",
+      "to": "#26262B"
     }
   },
   "topbarLinks": [
