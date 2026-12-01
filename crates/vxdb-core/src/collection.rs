@@ -375,8 +375,27 @@ impl Database {
 
         let entries = wal.replay()?;
 
+        // Creates and deletes stay in the WAL until the next open, after they
+        // already ran. Only the last one per collection decides its state:
+        // replaying an older delete would remove a collection created after it.
+        let last_ddl: HashMap<&str, usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                WalEntry::CreateCollection { name, .. } | WalEntry::DeleteCollection { name } => {
+                    Some((name.as_str(), i))
+                }
+                _ => None,
+            })
+            .collect();
+
         // Replay WAL entries into in-memory state + disk storage
-        for entry in &entries {
+        for (i, entry) in entries.iter().enumerate() {
+            if let WalEntry::CreateCollection { name, .. } | WalEntry::DeleteCollection { name } = entry {
+                if last_ddl[name.as_str()] != i {
+                    continue;
+                }
+            }
             match entry {
                 WalEntry::CreateCollection {
                     name,
@@ -1113,6 +1132,25 @@ mod tests {
             let names = db.list_collections();
             assert_eq!(names, vec!["docs"]);
         }
+    }
+
+    #[test]
+    fn test_recreated_collection_survives_reopen() {
+        // The WAL keeps [create, delete, create] until the next open. Replaying
+        // the stale delete used to remove the live collection's directory.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("testdb");
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.create_collection(sample_config("docs")).unwrap();
+            db.delete_collection("docs").unwrap();
+            db.create_collection(sample_config("docs")).unwrap();
+            db.with_collection_mut("docs", |c| c.upsert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new()))
+                .unwrap();
+        }
+        let db = Database::open(&db_path).unwrap();
+        let hits = db.with_collection("docs", |c| c.query(&[1.0, 0.0, 0.0], 1)).unwrap();
+        assert_eq!(hits[0].id, "a");
     }
 
     #[test]
