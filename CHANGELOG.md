@@ -20,6 +20,16 @@ Affects: Both
   follow hash order, which changed on every run (50 of 50 test queries
   reordered between two processes). `keyword_search` and the keyword side of
   `hybrid_query` now break ties by id, ascending. Scores are unchanged.
+- **Hybrid results come back in a stable order.** RRF fusion returned tied
+  fused scores in hash order, so `hybrid_query` reordered 50 of 50 test
+  queries between two processes. Fused ties now break by id.
+- **HNSW builds the same graph in every process on one machine.** The index
+  drew node levels from an unseeded RNG and rebuilds its graph on open, so
+  `query` on an HNSW collection returned a different top 10 for 4 to 6 of 50
+  queries between two processes. A fixed seed makes the graph depend only on
+  the inserts and the CPU's distance kernel, so machines with different SIMD
+  support can still build different graphs. Recall is unchanged (0.80 at 20k
+  vectors).
 
 ### Changed
 
