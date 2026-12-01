@@ -5,6 +5,29 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Both
+
+### Fixed
+
+- **Opening a store with documents is linear again.** The BM25 index summed
+  every document's length on each insert to refresh the average, so an open
+  rebuilt it in O(n²). The index now keeps a running total. At 100k documents
+  in Docker, open drops from 9.3 s to 1.1 s and a fresh 100k build from 10.7 s
+  to 2.6 s.
+- **Keyword ties come back in a stable order.** Equal BM25 scores used to
+  follow hash order, which changed on every run (50 of 50 test queries
+  reordered between two processes). `keyword_search` and the keyword side of
+  `hybrid_query` now break ties by id, ascending. Scores are unchanged.
+
+### Changed
+
+- **Smaller BM25 index.** Postings hold integer slots instead of id strings,
+  and the index stores each document's distinct terms instead of its full
+  token list. At 100k documents the index takes about 36 MB instead of 154 MB.
+  Keyword search runs about 2x faster (33.6 to 17.5 ms per query).
+
 ## [0.6.1] - 2026-12-01
 
 ### Fixed

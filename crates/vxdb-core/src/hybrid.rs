@@ -6,123 +6,165 @@ use crate::types::SearchResult;
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
-/// Simple in-memory BM25 index for keyword search.
+/// In-memory BM25 index for keyword search.
+///
+/// Documents live in integer slots, so postings hold `(slot, tf)` pairs
+/// instead of id strings. The total token count is kept as a running sum,
+/// which makes insert and remove independent of collection size.
 pub struct Bm25Index {
-    /// doc_id -> tokenized terms
-    docs: HashMap<String, Vec<String>>,
-    /// term -> (doc_id -> term frequency in that doc)
-    inverted: HashMap<String, HashMap<String, usize>>,
-    /// total number of documents
-    doc_count: usize,
-    /// average document length
-    avg_doc_len: f64,
+    /// external id -> slot
+    slots: HashMap<String, u32>,
+    /// slot -> external id, `None` for a free slot
+    ids: Vec<Option<String>>,
+    /// slot -> document length in tokens
+    lens: Vec<u32>,
+    /// slot -> distinct term ids, so remove knows which postings to touch
+    doc_terms: Vec<Box<[u32]>>,
+    /// freed slots, reused before growing the vectors
+    free: Vec<u32>,
+    /// term -> term id
+    term_ids: HashMap<String, u32>,
+    /// term id -> postings `(slot, term frequency)`, unordered
+    // ponytail: a term that loses its last posting keeps its id; the vocabulary
+    // only grows. Bounded by distinct tokens ever seen.
+    postings: Vec<Vec<(u32, u32)>>,
+    /// sum of `lens` over live slots
+    total_len: u64,
 }
 
 impl Bm25Index {
     pub fn new() -> Self {
         Self {
-            docs: HashMap::new(),
-            inverted: HashMap::new(),
-            doc_count: 0,
-            avg_doc_len: 0.0,
+            slots: HashMap::new(),
+            ids: Vec::new(),
+            lens: Vec::new(),
+            doc_terms: Vec::new(),
+            free: Vec::new(),
+            term_ids: HashMap::new(),
+            postings: Vec::new(),
+            total_len: 0,
         }
     }
 
     pub fn insert(&mut self, id: &str, text: &str) {
+        self.remove(id); // upsert
+
         let tokens = tokenize(text);
-
-        // Remove old entry if exists (upsert)
-        if self.docs.contains_key(id) {
-            self.remove(id);
+        let len = tokens.len();
+        let mut tf: HashMap<u32, u32> = HashMap::new();
+        for token in tokens {
+            let term = match self.term_ids.get(&token) {
+                Some(&t) => t,
+                None => {
+                    let t = self.postings.len() as u32;
+                    self.term_ids.insert(token, t);
+                    self.postings.push(Vec::new());
+                    t
+                }
+            };
+            *tf.entry(term).or_insert(0) += 1;
         }
 
-        for token in &tokens {
-            *self
-                .inverted
-                .entry(token.clone())
-                .or_default()
-                .entry(id.to_string())
-                .or_insert(0) += 1;
+        let slot = match self.free.pop() {
+            Some(s) => s,
+            None => {
+                self.ids.push(None);
+                self.lens.push(0);
+                self.doc_terms.push(Box::default());
+                (self.ids.len() - 1) as u32
+            }
+        };
+        for (&term, &count) in &tf {
+            self.postings[term as usize].push((slot, count));
         }
-
-        self.docs.insert(id.to_string(), tokens);
-        self.doc_count = self.docs.len();
-        self.recalc_avg_len();
+        let s = slot as usize;
+        self.ids[s] = Some(id.to_string());
+        self.lens[s] = len as u32;
+        self.doc_terms[s] = tf.into_keys().collect();
+        self.total_len += len as u64;
+        self.slots.insert(id.to_string(), slot);
     }
 
     pub fn remove(&mut self, id: &str) {
-        if let Some(tokens) = self.docs.remove(id) {
-            for token in &tokens {
-                if let Some(posting) = self.inverted.get_mut(token) {
-                    posting.remove(id);
-                    if posting.is_empty() {
-                        self.inverted.remove(token);
-                    }
-                }
+        let Some(slot) = self.slots.remove(id) else {
+            return;
+        };
+        let s = slot as usize;
+        // ponytail: linear scan of each term's postings, so deleting a doc full of
+        // common words costs ~0.3 ms at 100k docs (0.6.0: ~0.13 ms). Keep a slot ->
+        // position map per posting list if deletes get hot.
+        for &term in self.doc_terms[s].iter() {
+            let posting = &mut self.postings[term as usize];
+            if let Some(i) = posting.iter().position(|&(p, _)| p == slot) {
+                posting.swap_remove(i);
             }
-            self.doc_count = self.docs.len();
-            self.recalc_avg_len();
         }
+        self.total_len -= self.lens[s] as u64;
+        self.ids[s] = None;
+        self.lens[s] = 0;
+        self.doc_terms[s] = Box::default();
+        self.free.push(slot);
     }
 
-    fn recalc_avg_len(&mut self) {
-        if self.doc_count == 0 {
-            self.avg_doc_len = 0.0;
-        } else {
-            let total: usize = self.docs.values().map(|t| t.len()).sum();
-            self.avg_doc_len = total as f64 / self.doc_count as f64;
-        }
-    }
-
-    /// Search with BM25 scoring. Returns (doc_id, bm25_score) sorted by score desc.
+    /// Search with BM25 scoring. Returns (doc_id, bm25_score) sorted by score
+    /// desc, ties broken by id asc so equal scores come back in a stable order.
     pub fn search(&self, query: &str, top_k: usize) -> Vec<(String, f64)> {
         let query_tokens = tokenize(query);
-        if query_tokens.is_empty() || self.doc_count == 0 {
+        if query_tokens.is_empty() || self.slots.is_empty() || top_k == 0 {
             return Vec::new();
         }
 
-        let mut scores: HashMap<&str, f64> = HashMap::new();
-        let n = self.doc_count as f64;
+        let n = self.slots.len() as f64;
+        let avg_doc_len = self.total_len as f64 / n;
+        let mut scores: HashMap<u32, f64> = HashMap::new();
 
         for token in &query_tokens {
-            let posting = match self.inverted.get(token) {
-                Some(p) => p,
+            let posting = match self.term_ids.get(token) {
+                Some(&t) => &self.postings[t as usize],
                 None => continue,
             };
+            if posting.is_empty() {
+                continue;
+            }
 
             let df = posting.len() as f64;
             // IDF: log((N - df + 0.5) / (df + 0.5) + 1)
             let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
 
-            for (doc_id, &tf) in posting {
-                let doc_len = self.docs[doc_id.as_str()].len() as f64;
+            for &(slot, tf) in posting {
+                let doc_len = self.lens[slot as usize] as f64;
                 let tf = tf as f64;
 
                 // BM25 term score
-                let tf_norm = (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * doc_len / self.avg_doc_len));
+                let tf_norm = (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * doc_len / avg_doc_len));
                 let term_score = idf * tf_norm;
 
-                *scores.entry(doc_id.as_str()).or_insert(0.0) += term_score;
+                *scores.entry(slot).or_insert(0.0) += term_score;
             }
         }
 
-        let mut results: Vec<(&str, f64)> = scores.into_iter().collect();
-        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        results.truncate(top_k);
+        let id = |slot: u32| self.ids[slot as usize].as_deref().unwrap_or_default();
+        let rank = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then_with(|| id(a.0).cmp(id(b.0)));
+        let mut hits: Vec<(u32, f64)> = scores.into_iter().collect();
+        if hits.len() > top_k {
+            hits.select_nth_unstable_by(top_k - 1, rank);
+            hits.truncate(top_k);
+        }
+        hits.sort_unstable_by(rank);
 
-        results.into_iter().map(|(id, s)| (id.to_string(), s)).collect()
+        hits.into_iter().map(|(slot, s)| (id(slot).to_string(), s)).collect()
     }
 
     pub fn len(&self) -> usize {
-        self.doc_count
+        self.slots.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.doc_count == 0
+        self.slots.is_empty()
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.docs.contains_key(id)
+        self.slots.contains_key(id)
     }
 }
 
@@ -288,6 +330,89 @@ mod tests {
         let results = idx.search("hello", 10);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, "b");
+    }
+
+    #[test]
+    fn test_bm25_ties_break_by_id() {
+        let mut idx = Bm25Index::new();
+        for id in ["d", "b", "e", "a", "c"] {
+            idx.insert(id, "same words here");
+        }
+        let ids = |r: Vec<(String, f64)>| r.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(idx.search("words", 10)), ["a", "b", "c", "d", "e"]);
+        // top_k cut keeps the smallest ids among equal scores
+        assert_eq!(ids(idx.search("words", 2)), ["a", "b"]);
+    }
+
+    #[test]
+    fn test_bm25_reused_slot_drops_old_terms() {
+        let mut idx = Bm25Index::new();
+        idx.insert("a", "alpha beta");
+        idx.insert("b", "gamma delta");
+        idx.remove("a");
+        idx.insert("c", "epsilon zeta"); // takes a's freed slot
+        assert!(idx.search("alpha", 10).is_empty());
+        assert_eq!(idx.search("epsilon", 10)[0].0, "c");
+        assert!(idx.contains("c") && !idx.contains("a"));
+        assert_eq!(idx.len(), 2);
+    }
+
+    /// Scores must equal textbook BM25 over the live documents after any mix
+    /// of inserts, upserts and removes.
+    #[test]
+    fn test_bm25_matches_reference_under_churn() {
+        let words = ["red", "green", "blue", "cat", "dog", "port", "8080", "uv", "sqlite", "postgres"];
+        let mut seed = 7u64;
+        let mut next = |m: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % m
+        };
+        let mut idx = Bm25Index::new();
+        let mut live: HashMap<String, Vec<String>> = HashMap::new();
+        for step in 0..3000 {
+            let id = format!("d{}", next(200));
+            if next(5) == 0 {
+                idx.remove(&id);
+                live.remove(&id);
+            } else {
+                let text: Vec<&str> = (0..next(12)).map(|_| words[next(words.len())]).collect();
+                let text = text.join(" ");
+                idx.insert(&id, &text);
+                live.insert(id, tokenize(&text));
+            }
+            if step % 100 != 99 {
+                continue;
+            }
+            assert_eq!(idx.len(), live.len());
+            let query = format!("{} {} {}", words[next(10)], words[next(10)], words[next(10)]);
+            let n = live.len() as f64;
+            let avg = live.values().map(|t| t.len()).sum::<usize>() as f64 / n;
+            let mut want: Vec<(String, f64)> = live
+                .iter()
+                .filter_map(|(id, toks)| {
+                    let mut score = 0.0;
+                    let mut hit = false;
+                    for q in tokenize(&query) {
+                        let df = live.values().filter(|t| t.contains(&q)).count() as f64;
+                        let tf = toks.iter().filter(|t| **t == q).count() as f64;
+                        if tf == 0.0 {
+                            continue;
+                        }
+                        hit = true;
+                        let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+                        score += idf * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * toks.len() as f64 / avg));
+                    }
+                    hit.then(|| (id.clone(), score))
+                })
+                .collect();
+            want.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            want.truncate(15);
+            let got = idx.search(&query, 15);
+            assert_eq!(got.len(), want.len(), "query {query:?}");
+            for ((gi, gs), (wi, ws)) in got.iter().zip(&want) {
+                assert!((gs - ws).abs() < 1e-9, "query {query:?}: {gi}={gs} vs {wi}={ws}");
+            }
+        }
     }
 
     #[test]
