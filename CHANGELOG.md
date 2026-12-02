@@ -5,6 +5,23 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Both (Python binding, dependencies)
+
+### Security
+
+- **PyO3 0.22 to 0.29.** Every wheel bundles PyO3, and 0.22 carries three
+  advisories: an out-of-bounds read in the `PyList` and `PyTuple` iterators'
+  `nth` (high), a missing `Sync` bound on `PyCFunction::new_closure` (medium)
+  and an overflow risk in `PyString::from_object` (low). vxdb calls none of
+  these APIs, and the Python API is unchanged.
+- **Dependency bumps for the other 17 GitHub alerts.** openssl, rustls and
+  rustls-webpki come in only through `reqwest`, which the server's tests use,
+  so no wheel or server binary links them. They move to 0.10.82, 0.23.46 and
+  0.103.17. rand moves from 0.8.5 to 0.8.8 (low: unsound with a custom
+  logger).
+
 ## [0.6.2] - 2026-12-01
 
 Affects: Both (BM25 index, hybrid and HNSW ties), Database (shared stores, re-created collections)
