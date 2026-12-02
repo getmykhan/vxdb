@@ -1,5 +1,3 @@
-#![allow(clippy::useless_conversion)]
-
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -7,6 +5,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use pyo3::IntoPyObjectExt;
 
 use vxdb_core::collection::Database as CoreDatabase;
 use vxdb_core::filter::Filter;
@@ -23,10 +22,10 @@ fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
         Ok(serde_json::json!(f))
     } else if let Ok(s) = obj.extract::<String>() {
         Ok(serde_json::Value::String(s))
-    } else if let Ok(list) = obj.downcast::<PyList>() {
+    } else if let Ok(list) = obj.cast::<PyList>() {
         let arr: PyResult<Vec<serde_json::Value>> = list.iter().map(|item| py_to_json(&item)).collect();
         Ok(serde_json::Value::Array(arr?))
-    } else if let Ok(dict) = obj.downcast::<PyDict>() {
+    } else if let Ok(dict) = obj.cast::<PyDict>() {
         let mut map = serde_json::Map::new();
         for (k, v) in dict.iter() {
             let key: String = k.extract()?;
@@ -38,30 +37,30 @@ fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     }
 }
 
-fn json_to_py(py: Python<'_>, val: &serde_json::Value) -> PyResult<PyObject> {
+fn json_to_py(py: Python<'_>, val: &serde_json::Value) -> PyResult<Py<PyAny>> {
     match val {
         serde_json::Value::Null => Ok(py.None()),
-        serde_json::Value::Bool(b) => Ok(b.to_object(py)),
+        serde_json::Value::Bool(b) => b.into_py_any(py),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Ok(i.to_object(py))
+                i.into_py_any(py)
             } else if let Some(f) = n.as_f64() {
-                Ok(f.to_object(py))
+                f.into_py_any(py)
             } else {
                 Ok(py.None())
             }
         }
-        serde_json::Value::String(s) => Ok(s.to_object(py)),
+        serde_json::Value::String(s) => s.into_py_any(py),
         serde_json::Value::Array(arr) => {
-            let items: PyResult<Vec<PyObject>> = arr.iter().map(|v| json_to_py(py, v)).collect();
-            Ok(PyList::new_bound(py, items?).to_object(py))
+            let items: PyResult<Vec<Py<PyAny>>> = arr.iter().map(|v| json_to_py(py, v)).collect();
+            PyList::new(py, items?)?.into_py_any(py)
         }
         serde_json::Value::Object(map) => {
-            let dict = PyDict::new_bound(py);
+            let dict = PyDict::new(py);
             for (k, v) in map {
                 dict.set_item(k, json_to_py(py, v)?)?;
             }
-            Ok(dict.to_object(py))
+            dict.into_py_any(py)
         }
     }
 }
@@ -93,20 +92,20 @@ fn vex_err(e: vxdb_core::VexError) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
-fn results_to_py(py: Python<'_>, results: Vec<vxdb_core::types::SearchResult>) -> PyResult<Vec<PyObject>> {
+fn results_to_py(py: Python<'_>, results: Vec<vxdb_core::types::SearchResult>) -> PyResult<Vec<Py<PyAny>>> {
     results
         .into_iter()
         .map(|r| {
-            let dict = PyDict::new_bound(py);
+            let dict = PyDict::new(py);
             dict.set_item("id", &r.id)?;
             dict.set_item("score", r.score)?;
-            let meta_dict = PyDict::new_bound(py);
+            let meta_dict = PyDict::new(py);
             for (k, v) in &r.metadata {
                 meta_dict.set_item(k, json_to_py(py, v)?)?;
             }
             dict.set_item("metadata", meta_dict)?;
             dict.set_item("document", r.document)?;
-            Ok(dict.to_object(py))
+            dict.into_py_any(py)
         })
         .collect()
 }
@@ -121,7 +120,7 @@ fn results_to_py(py: Python<'_>, results: Vec<vxdb_core::types::SearchResult>) -
 /// standard buffer interface it (and others) implement. Otherwise fall back to
 /// extracting a `List[List[float]]`.
 fn extract_vectors(vectors: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f32>>> {
-    if let Ok(buf) = PyBuffer::<f32>::get_bound(vectors) {
+    if let Ok(buf) = PyBuffer::<f32>::get(vectors) {
         // `dim > 0` guards `chunks(0)`, which panics. A zero-width buffer falls
         // through to the list path and yields a clean dimension/empty error.
         if buf.dimensions() == 2 && buf.is_c_contiguous() && buf.shape()[1] > 0 {
@@ -154,7 +153,7 @@ impl Collection {
             Some(list) => {
                 let mut result = Vec::new();
                 for item in list.iter() {
-                    let dict = item.downcast::<PyDict>()?;
+                    let dict = item.cast::<PyDict>()?;
                     let mut map = HashMap::new();
                     for (k, v) in dict.iter() {
                         let key: String = k.extract()?;
@@ -188,7 +187,7 @@ impl Collection {
         top_k: usize,
         filter: Option<Bound<'_, PyDict>>,
         ef_search: Option<usize>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         // Parse the filter while we still hold the GIL (it reads a Python dict).
         let parsed = match filter {
             Some(filter_dict) => {
@@ -201,7 +200,7 @@ impl Collection {
         // Release the GIL for the search itself: it runs pure Rust over a shared
         // read lock, so independent queries on other threads execute in parallel.
         let results = py
-            .allow_threads(|| match &parsed {
+            .detach(|| match &parsed {
                 Some(f) => self.db.with_collection(&self.name, |c| {
                     c.query_with_filter_ef(&vector, top_k, f, ef_search)
                 }),
@@ -222,10 +221,10 @@ impl Collection {
         query: &str,
         top_k: usize,
         alpha: f32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let query = query.to_string();
         let results = py
-            .allow_threads(|| {
+            .detach(|| {
                 self.db
                     .with_collection(&self.name, |c| c.hybrid_query(&vector, &query, top_k, alpha))
             })
@@ -240,10 +239,10 @@ impl Collection {
         py: Python<'_>,
         query: &str,
         top_k: usize,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let query = query.to_string();
         let results = py
-            .allow_threads(|| {
+            .detach(|| {
                 self.db
                     .with_collection(&self.name, |c| c.keyword_search(&query, top_k))
             })
