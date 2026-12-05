@@ -157,26 +157,30 @@ impl PersistentStorage {
             return Ok(HashMap::new());
         }
         let conn = self.conn.lock().map_err(|e| VexError::Internal(e.to_string()))?;
-        let placeholders = vec!["?"; ids.len()].join(",");
-        let sql = format!(
-            "SELECT id, document FROM entries WHERE id IN ({}) AND document IS NOT NULL",
-            placeholders
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| VexError::Internal(e.to_string()))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-                let id: String = row.get(0)?;
-                let document: String = row.get(1)?;
-                Ok((id, document))
-            })
-            .map_err(|e| VexError::Internal(e.to_string()))?;
-
         let mut map = HashMap::new();
-        for row in rows {
-            let (id, document) = row.map_err(|e| VexError::Internal(e.to_string()))?;
-            map.insert(id, document);
+        // SQLite binds at most 32,766 parameters per statement (the default
+        // SQLITE_MAX_VARIABLE_NUMBER), so a large top_k needs several queries.
+        for chunk in ids.chunks(32_766) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, document FROM entries WHERE id IN ({}) AND document IS NOT NULL",
+                placeholders
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| VexError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    let id: String = row.get(0)?;
+                    let document: String = row.get(1)?;
+                    Ok((id, document))
+                })
+                .map_err(|e| VexError::Internal(e.to_string()))?;
+
+            for row in rows {
+                let (id, document) = row.map_err(|e| VexError::Internal(e.to_string()))?;
+                map.insert(id, document);
+            }
         }
         Ok(map)
     }
@@ -302,5 +306,24 @@ mod tests {
         assert!(!docs.contains_key("b")); // NULL document omitted
         assert!(!docs.contains_key("missing")); // absent id omitted
         assert_eq!(docs.len(), 1);
+    }
+
+    #[test]
+    fn test_get_documents_beyond_sqlite_variable_limit() {
+        // 40,000 ids is past SQLite's 32,766 bound parameters per statement.
+        let tmp = TempDir::new().unwrap();
+        let mut store = PersistentStorage::create(&tmp.path().join("coll"), 2).unwrap();
+        let ids: Vec<String> = (0..40_000).map(|i| i.to_string()).collect();
+        let batch: Vec<_> = ids
+            .iter()
+            .map(|id| (id.clone(), vec![0.0, 0.0], HashMap::new(), Some(format!("doc {id}"))))
+            .collect();
+        store.save_batch(&batch).unwrap();
+
+        let docs = store.get_documents(&ids).unwrap();
+
+        assert_eq!(docs.len(), 40_000);
+        assert_eq!(docs["0"], "doc 0");
+        assert_eq!(docs["39999"], "doc 39999");
     }
 }

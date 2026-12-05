@@ -471,7 +471,8 @@ def test_concurrent_queries_scale_across_threads():
         t.join()
     threaded = time.perf_counter() - t0
 
-    assert threaded < serial / 1.6, f"expected query parallelism; serial={serial:.3f}s threaded={threaded:.3f}s"
+    # Docker, 4 CPUs, 2 kept busy: 1.43x to 3.22x in 40 runs. GIL-held queries give about 1x.
+    assert threaded < serial / 1.2, f"expected query parallelism; serial={serial:.3f}s threaded={threaded:.3f}s"
 
 
 @pytest.mark.parametrize("index", ["flat", "hnsw"])
