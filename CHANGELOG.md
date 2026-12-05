@@ -5,6 +5,29 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Database (persistent queries with a large top_k), Both (thread-scaling test)
+
+### Fixed
+
+- **A persistent query can return more than 32,766 hits.** Each query fetched
+  its hits' documents with one SQL `IN` list, and SQLite binds at most 32,766
+  parameters per statement. So `query`, `keyword_search` and `hybrid_query` on
+  a `Database(path=...)` collection raised `ValueError: too many SQL variables`
+  for a `top_k` above that, with the whole statement in the message. The
+  lookup now runs in chunks. In Docker, `top_k=40,000` over 40,000 documents
+  fails on 0.6.3 and now returns all 40,000 hits with their documents. A
+  smaller `top_k` runs the same single statement as before.
+
+### Changed
+
+- **The thread-scaling test asks for 1.2x instead of 1.6x.**
+  `test_concurrent_queries_scale_across_threads` failed on busy machines (1 of
+  204 Docker runs). On 4 CPUs with 2 kept busy, 4 threads ran 1.43x to 3.22x
+  faster than serial over 40 runs, and the 1.6x bar failed 1 of them. Queries
+  that held the GIL would run about 1x, which the test still catches.
+
 ## [0.6.3] - 2026-12-01
 
 Affects: Both (Python binding, dependencies)
