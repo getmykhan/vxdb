@@ -82,17 +82,18 @@ impl Collection {
         let config: CollectionConfig = serde_json::from_slice(&config_bytes)?;
 
         let storage = PersistentStorage::open(path)?;
-        let entries = storage.load_all()?;
-
         let mut index = Self::make_index(&config);
         let mut text_index = Bm25Index::new();
 
-        for (id, vector, metadata, document) in entries {
+        // One vector in memory at a time: the flat index copies each into its
+        // own buffer, so collecting them all first would double peak memory.
+        storage.for_each_entry(|(id, vector, metadata, document)| {
             index.insert(id.clone(), vector, metadata)?;
             if let Some(doc) = &document {
                 text_index.insert(&id, doc);
             }
-        }
+            Ok(())
+        })?;
 
         Ok(Self {
             config,
@@ -300,6 +301,8 @@ impl Collection {
 
     /// Attach document text to the (already top-k) results in place.
     fn attach_documents(&self, results: &mut [SearchResult]) -> VexResult<()> {
+        // Always ask the store: another handle or process sharing it may have
+        // written a document this handle never saw.
         let ids: Vec<String> = results.iter().map(|r| r.id.clone()).collect();
         let docs = self.fetch_documents(&ids)?;
         for r in results.iter_mut() {
@@ -1261,6 +1264,49 @@ mod tests {
             let db = Database::open(&db_path).unwrap();
             let results = db.with_collection("docs", |c| c.query(&[1.0, 0.0, 0.0], 1)).unwrap();
             assert_eq!(results[0].document.as_deref(), Some("persisted document text"));
+        }
+    }
+
+    #[test]
+    fn test_query_documents_match_the_store() {
+        // The first document, an empty one, a reopen and deleting the last one
+        // must each return exactly what SQLite holds.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("testdb");
+        let docs = |db: &Database| -> HashMap<String, Option<String>> {
+            db.with_collection("docs", |c| c.query(&[1.0, 0.0, 0.0], 10))
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.document))
+                .collect()
+        };
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.create_collection(sample_config("docs")).unwrap();
+            db.with_collection_mut("docs", |c| c.upsert("plain".into(), vec![1.0, 0.0, 0.0], HashMap::new()))
+                .unwrap();
+            assert_eq!(docs(&db)["plain"], None);
+            db.with_collection_mut("docs", |c| {
+                c.upsert_with_doc("a".into(), vec![0.9, 0.1, 0.0], HashMap::new(), "alpha")?;
+                c.upsert_with_doc("e".into(), vec![0.8, 0.2, 0.0], HashMap::new(), "")
+            })
+            .unwrap();
+            let d = docs(&db);
+            assert_eq!(d["plain"], None);
+            assert_eq!(d["a"].as_deref(), Some("alpha"));
+            assert_eq!(d["e"].as_deref(), Some(""));
+        }
+        {
+            let db = Database::open(&db_path).unwrap();
+            let d = docs(&db);
+            assert_eq!(d["a"].as_deref(), Some("alpha"));
+            assert_eq!(d["e"].as_deref(), Some(""));
+            db.with_collection_mut("docs", |c| {
+                c.delete("a")?;
+                c.delete("e")
+            })
+            .unwrap();
+            assert!(docs(&db).values().all(Option::is_none));
         }
     }
 

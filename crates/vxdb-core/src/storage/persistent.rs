@@ -118,35 +118,46 @@ impl PersistentStorage {
         Ok(affected > 0)
     }
 
-    /// Load all stored entries. Returns (id, vector, metadata, document).
-    pub fn load_all(&self) -> VexResult<Vec<StoredEntry>> {
-        let conn = self.conn.lock().map_err(|e| VexError::Internal(e.to_string()))?;
-        let mut stmt = conn
-            .prepare("SELECT id, vector_idx, metadata, document FROM entries")
-            .map_err(|e| VexError::Internal(e.to_string()))?;
-
-        let rows: Vec<_> = stmt
-            .query_map([], |row| {
-                let id: String = row.get(0)?;
-                let vector_idx: i64 = row.get(1)?;
-                let meta_json: String = row.get(2)?;
-                let document: Option<String> = row.get(3)?;
-                Ok((id, vector_idx, meta_json, document))
-            })
-            .map_err(|e| VexError::Internal(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| VexError::Internal(e.to_string()))?;
+    /// Pass every stored (id, vector, metadata, document) to `f`, reading one
+    /// vector at a time.
+    pub fn for_each_entry(&self, mut f: impl FnMut(StoredEntry) -> VexResult<()>) -> VexResult<()> {
+        let rows: Vec<_> = {
+            let conn = self.conn.lock().map_err(|e| VexError::Internal(e.to_string()))?;
+            let mut stmt = conn
+                .prepare("SELECT id, vector_idx, metadata, document FROM entries")
+                .map_err(|e| VexError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let vector_idx: i64 = row.get(1)?;
+                    let meta_json: String = row.get(2)?;
+                    let document: Option<String> = row.get(3)?;
+                    Ok((id, vector_idx, meta_json, document))
+                })
+                .map_err(|e| VexError::Internal(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| VexError::Internal(e.to_string()))?;
+            rows
+        };
 
         // Map once, after the SELECT: a writer appends each vector before it
         // inserts the row, so this mapping covers every row just read.
         let mmap = self.vectors.map()?;
-        let mut entries = Vec::new();
         for (id, vector_idx, meta_json, document) in rows {
             let vector = self.vectors.read(&mmap, vector_idx as usize)?;
             let metadata: Metadata = serde_json::from_str(&meta_json)?;
-            entries.push((id, vector, metadata, document));
+            f((id, vector, metadata, document))?;
         }
+        Ok(())
+    }
 
+    #[cfg(test)]
+    fn load_all(&self) -> VexResult<Vec<StoredEntry>> {
+        let mut entries = Vec::new();
+        self.for_each_entry(|e| {
+            entries.push(e);
+            Ok(())
+        })?;
         Ok(entries)
     }
 

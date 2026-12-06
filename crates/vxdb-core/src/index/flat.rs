@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::distance::Metric;
 use crate::error::{VexError, VexResult};
@@ -6,10 +7,46 @@ use crate::types::{Metadata, SearchResult, VectorData};
 
 use super::VectorIndex;
 
+/// A distance with a total order, for the top-k heap. `-0.0` is folded into
+/// `0.0` so the two tie like they did under `partial_cmp`, and NaN of either
+/// sign ranks last (`total_cmp` alone puts a negative NaN first).
+#[derive(Clone, Copy)]
+struct OrdDist(f32);
+
+impl OrdDist {
+    fn new(d: f32) -> Self {
+        Self(if d.is_nan() { f32::INFINITY } else { d + 0.0 })
+    }
+}
+
+impl PartialEq for OrdDist {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for OrdDist {}
+
+impl PartialOrd for OrdDist {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdDist {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
 pub struct FlatIndex {
     dimension: usize,
     metric: Metric,
-    vectors: Vec<VectorData>,
+    /// Every vector back to back: slot `i` is `data[i * dimension..][..dimension]`.
+    /// One allocation streams through the cache faster than one per vector.
+    data: Vec<f32>,
+    /// `metric.norm_factor` of each vector, one per slot.
+    norms: Vec<f32>,
     ids: Vec<String>,
     metadata: Vec<Metadata>,
     id_to_idx: HashMap<String, usize>,
@@ -20,7 +57,8 @@ impl FlatIndex {
         Self {
             dimension,
             metric,
-            vectors: Vec::new(),
+            data: Vec::new(),
+            norms: Vec::new(),
             ids: Vec::new(),
             metadata: Vec::new(),
             id_to_idx: HashMap::new(),
@@ -40,16 +78,19 @@ impl VectorIndex for FlatIndex {
             return Err(VexError::EmptyVector);
         }
 
+        let norm = self.metric.norm_factor(&vector);
         if let Some(&idx) = self.id_to_idx.get(&id) {
-            self.vectors[idx] = vector;
+            self.norms[idx] = norm;
+            self.data[idx * self.dimension..][..self.dimension].copy_from_slice(&vector);
             self.metadata[idx] = metadata;
             return Ok(());
         }
 
-        let idx = self.vectors.len();
+        let idx = self.ids.len();
         self.id_to_idx.insert(id.clone(), idx);
         self.ids.push(id);
-        self.vectors.push(vector);
+        self.data.extend_from_slice(&vector);
+        self.norms.push(norm);
         self.metadata.push(metadata);
         Ok(())
     }
@@ -68,19 +109,45 @@ impl VectorIndex for FlatIndex {
             });
         }
 
-        let mut scored: Vec<(usize, f32)> = self
-            .vectors
-            .iter()
+        // An empty index also covers dimension 0, where chunks_exact(0) would panic.
+        if top_k == 0 || self.ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Keys order by (distance, slot), the order the old stable sort gave,
+        // so tied distances come back in the same order as before.
+        let qn = self.metric.norm_factor(query);
+        let keys = self
+            .data
+            .chunks_exact(self.dimension)
+            .zip(&self.norms)
             .enumerate()
-            .map(|(i, v)| (i, self.metric.distance(query, v)))
-            .collect();
+            .map(|(i, (v, &vn))| (OrdDist::new(self.metric.distance_cached(query, qn, v, vn)), i));
+        let best = if top_k.saturating_mul(2) >= self.ids.len() {
+            // Half the rows or more come back (a filtered query over 100 rows
+            // fetches all 100): one sort beats pushing each through the heap.
+            let mut all: Vec<(OrdDist, usize)> = keys.collect();
+            all.sort_unstable();
+            all.truncate(top_k);
+            all
+        } else {
+            // Keep the k best in a bounded max-heap instead of sorting all N.
+            let mut heap: BinaryHeap<(OrdDist, usize)> = BinaryHeap::with_capacity(top_k + 1);
+            for key in keys {
+                if heap.len() < top_k {
+                    heap.push(key);
+                } else if let Some(mut worst) = heap.peek_mut() {
+                    if key < *worst {
+                        *worst = key;
+                    }
+                }
+            }
+            heap.into_sorted_vec()
+        };
 
-        scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
-
-        let results = scored
+        let results = best
             .into_iter()
-            .map(|(idx, dist)| SearchResult {
+            .map(|(OrdDist(dist), idx)| SearchResult {
                 id: self.ids[idx].clone(),
                 score: dist,
                 metadata: self.metadata[idx].clone(),
@@ -97,22 +164,25 @@ impl VectorIndex for FlatIndex {
             None => return Ok(false),
         };
 
-        let last = self.vectors.len() - 1;
+        let last = self.ids.len() - 1;
         if idx != last {
-            self.vectors.swap(idx, last);
+            let d = self.dimension;
+            self.data.copy_within(last * d..(last + 1) * d, idx * d);
+            self.norms.swap(idx, last);
             self.ids.swap(idx, last);
             self.metadata.swap(idx, last);
             self.id_to_idx.insert(self.ids[idx].clone(), idx);
         }
 
-        self.vectors.pop();
+        self.data.truncate(last * self.dimension);
+        self.norms.pop();
         self.ids.pop();
         self.metadata.pop();
         Ok(true)
     }
 
     fn len(&self) -> usize {
-        self.vectors.len()
+        self.ids.len()
     }
 
     fn contains(&self, id: &str) -> bool {
@@ -209,6 +279,86 @@ mod tests {
         assert!(idx.contains("b"));
 
         assert!(!idx.delete("nonexistent").unwrap());
+    }
+
+    #[test]
+    fn test_scores_match_metric_after_overwrites_and_deletes() {
+        // Each vector's cached norm must follow it through overwrite and the
+        // swap-remove in delete, or cosine scores drift from the true distance.
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let dim = 24;
+        for metric in [Metric::Cosine, Metric::Euclidean, Metric::DotProduct] {
+            let mut idx = FlatIndex::new(dim, metric);
+            let mut truth: HashMap<String, Vec<f32>> = HashMap::new();
+            for i in 0..300 {
+                let scale = rng.gen_range(0.1f32..50.0);
+                let v: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0f32..1.0) * scale).collect();
+                let id = format!("v{}", i % 200); // v0..v99 are overwritten once
+                idx.insert(id.clone(), v.clone(), HashMap::new()).unwrap();
+                truth.insert(id, v);
+            }
+            for i in (0..200).step_by(3) {
+                let id = format!("v{i}");
+                assert!(idx.delete(&id).unwrap());
+                truth.remove(&id);
+            }
+            idx.insert("zero".into(), vec![0.0; dim], HashMap::new()).unwrap();
+            truth.insert("zero".into(), vec![0.0; dim]);
+
+            let q: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let got = idx.search(&q, truth.len()).unwrap();
+            assert_eq!(got.len(), truth.len());
+            for r in &got {
+                let want = metric.distance(&q, &truth[&r.id]);
+                assert!(
+                    (r.score - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "{metric:?} {}: {} vs {}",
+                    r.id,
+                    r.score,
+                    want
+                );
+            }
+            assert!(got.windows(2).all(|w| w[0].score <= w[1].score));
+        }
+    }
+
+    #[test]
+    fn test_top_k_matches_a_full_stable_sort() {
+        // The heap must return exactly what 0.6.4's full stable sort returned:
+        // same ids, same order, ties included. Vectors are quantized so many
+        // distances tie exactly, and deletes reshuffle slots first.
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(17);
+        let dim = 4;
+        for metric in [Metric::Cosine, Metric::Euclidean, Metric::DotProduct] {
+            let mut idx = FlatIndex::new(dim, metric);
+            for i in 0..120 {
+                let v: Vec<f32> = (0..dim).map(|_| rng.gen_range(-2i32..=2) as f32).collect();
+                idx.insert(format!("v{i}"), v, HashMap::new()).unwrap();
+            }
+            for i in (0..120).step_by(7) {
+                idx.delete(&format!("v{i}")).unwrap();
+            }
+            for _ in 0..20 {
+                let q: Vec<f32> = (0..dim).map(|_| rng.gen_range(-2i32..=2) as f32).collect();
+                let qn = metric.norm_factor(&q);
+                let mut want: Vec<(usize, f32)> = idx
+                    .data
+                    .chunks_exact(dim)
+                    .zip(&idx.norms)
+                    .map(|(v, &n)| metric.distance_cached(&q, qn, v, n))
+                    .enumerate()
+                    .collect();
+                want.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+                for k in [0, 1, 5, 37, idx.len(), idx.len() + 5] {
+                    let hits = idx.search(&q, k).unwrap();
+                    let got: Vec<&str> = hits.iter().map(|r| r.id.as_str()).collect();
+                    let exp: Vec<&str> = want.iter().take(k).map(|&(i, _)| idx.ids[i].as_str()).collect();
+                    assert_eq!(got, exp, "{metric:?} k={k}");
+                }
+            }
+        }
     }
 
     #[test]
