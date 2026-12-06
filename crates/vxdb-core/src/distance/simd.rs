@@ -16,27 +16,29 @@ pub(crate) fn avx2_available() -> bool {
 pub(crate) mod neon {
     use core::arch::aarch64::*;
 
+    /// Eight accumulators, 32 floats per step: with four, each FMA waited on
+    /// the one before it in its chain. Cosine runs on this kernel too.
     #[target_feature(enable = "neon")]
     pub(crate) unsafe fn dot(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len().min(b.len());
         let (pa, pb) = (a.as_ptr(), b.as_ptr());
-        let mut acc0 = vdupq_n_f32(0.0);
-        let mut acc1 = vdupq_n_f32(0.0);
-        let mut acc2 = vdupq_n_f32(0.0);
-        let mut acc3 = vdupq_n_f32(0.0);
+        let mut acc = [vdupq_n_f32(0.0); 8];
         let mut i = 0;
-        while i + 16 <= n {
-            acc0 = vfmaq_f32(acc0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
-            acc1 = vfmaq_f32(acc1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
-            acc2 = vfmaq_f32(acc2, vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
-            acc3 = vfmaq_f32(acc3, vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
-            i += 16;
+        while i + 32 <= n {
+            for (j, s) in acc.iter_mut().enumerate() {
+                *s = vfmaq_f32(*s, vld1q_f32(pa.add(i + 4 * j)), vld1q_f32(pb.add(i + 4 * j)));
+            }
+            i += 32;
         }
         while i + 4 <= n {
-            acc0 = vfmaq_f32(acc0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            acc[0] = vfmaq_f32(acc[0], vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
             i += 4;
         }
-        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+        let s01 = vaddq_f32(acc[0], acc[1]);
+        let s23 = vaddq_f32(acc[2], acc[3]);
+        let s45 = vaddq_f32(acc[4], acc[5]);
+        let s67 = vaddq_f32(acc[6], acc[7]);
+        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s01, s23), vaddq_f32(s45, s67)));
         while i < n {
             sum += *pa.add(i) * *pb.add(i);
             i += 1;

@@ -1,5 +1,7 @@
 """End-to-end tests for vxdb embedded mode (PyO3 bindings)."""
 
+import math
+import random
 import subprocess
 import sys
 
@@ -182,6 +184,209 @@ def test_hnsw_index():
     results = coll.query(vector=[1.0, 0.0, 0.0], top_k=2)
     assert len(results) == 2
     assert results[0]["id"] == "a"
+
+
+@pytest.mark.parametrize("index", ["flat", "hnsw"])
+def test_upsert_replaces_the_hit(index):
+    # 0.6.4's HNSW returned an upserted id twice, once scored on its old vector.
+    db = vxdb.Database()
+    coll = db.create_collection("u", dimension=3, metric="cosine", index=index)
+    coll.upsert(ids=["a", "b"], vectors=[[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    coll.upsert(ids=["a"], vectors=[[0.0, 1.0, 0.0]])
+    hits = coll.query(vector=[1.0, 0.0, 0.0], top_k=10)
+    assert sorted(h["id"] for h in hits) == ["a", "b"]
+    assert next(h for h in hits if h["id"] == "a")["score"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_dimension_zero_query_returns_nothing():
+    coll = vxdb.Database().create_collection("z", dimension=0)
+    assert coll.query(vector=[], top_k=1) == []
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_nan_scored_row_ranks_last(sign):
+    coll = vxdb.Database().create_collection("n", dimension=2, metric="dot")
+    nan = math.copysign(float("nan"), sign)
+    coll.upsert(ids=["best", "ok", "bad"], vectors=[[1.0, 0.0], [0.5, 0.0], [nan, 0.0]])
+    assert [h["id"] for h in coll.query(vector=[1.0, 0.0], top_k=2)] == ["best", "ok"]
+
+
+def test_parallel_vectors_score_zero_cosine():
+    coll = vxdb.Database().create_collection("p", dimension=3, metric="cosine")
+    coll.upsert(ids=["b", "a"], vectors=[[6.0, 9.0, 18.0], [2.0, 3.0, 6.0]])
+    hits = coll.query(vector=[2.0, 3.0, 6.0], top_k=2)
+    assert [(h["id"], h["score"]) for h in hits] == [("b", 0.0), ("a", 0.0)]
+
+
+@pytest.mark.parametrize(
+    "others, step, top_k",
+    [
+        ([("other", [50.0, 0.0])], 0.01, 10),
+        ([("b", [1000.0, 0.0])], 1.0, 2),
+        ([("b", [10.0, 0.0]), ("c", [20.0, 0.0])], 0.001, 3),
+        ([], 0.001, 1),
+    ],
+)
+def test_hnsw_keeps_an_id_upserted_hundreds_of_times(others, step, top_k):
+    # Each upsert retires the old node. Those must not crowd the live one out.
+    coll = vxdb.Database().create_collection("churn", dimension=2, metric="l2", index="hnsw")
+    for oid, v in others:
+        coll.upsert(ids=[oid], vectors=[v])
+    for i in range(300):
+        coll.upsert(ids=["a"], vectors=[[i * step, 0.0]])
+    ids = [h["id"] for h in coll.query(vector=[0.0, 0.0], top_k=top_k)]
+    assert "a" in ids
+    assert len(ids) == len(set(ids)) == min(top_k, coll.count())
+
+
+def test_hnsw_unchanged_upsert_keeps_the_id():
+    coll = vxdb.Database().create_collection("same", dimension=4, index="hnsw")
+    v = [0.1, 0.2, 0.3, 0.4]
+    for _ in range(80):
+        coll.upsert(ids=["a"], vectors=[v], metadata=[{"n": 1}])
+        assert [h["id"] for h in coll.query(vector=v, top_k=1)] == ["a"]
+
+
+# Each change used to add a node, and 33+ copies at one point filled every
+# neighbor list there, so the newest copy had no incoming link.
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_hnsw_finds_an_id_deleted_and_added_back(metric):
+    coll = vxdb.Database().create_collection("c", dimension=4, metric=metric, index="hnsw")
+    v = [0.1, 0.2, 0.3, 0.4]
+    coll.upsert(ids=["other"], vectors=[[0.4, 0.3, 0.2, 0.1]])
+    for _ in range(120):
+        coll.delete(["a"])
+        coll.upsert(ids=["a"], vectors=[v])
+        ids = [h["id"] for h in coll.query(vector=v, top_k=3)]
+        assert "a" in ids and len(ids) == len(set(ids))
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+def test_hnsw_finds_an_id_toggled_between_two_vectors(metric):
+    coll = vxdb.Database().create_collection("c", dimension=4, metric=metric, index="hnsw")
+    states = ([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0])
+    coll.upsert(ids=["other"], vectors=[[0.0, 0.0, 1.0, 0.0]])
+    for n in range(300):
+        coll.upsert(ids=["a"], vectors=[states[n % 2]])
+        assert [h["id"] for h in coll.query(vector=states[n % 2], top_k=3)].count("a") == 1
+
+
+def test_hnsw_finds_an_id_cycling_through_three_values():
+    coll = vxdb.Database().create_collection("c", dimension=16, metric="l2", index="hnsw")
+    coll.upsert(ids=[f"v{i}" for i in range(500)], vectors=_gauss_rows(500, 16, 5))
+    states = _gauss_rows(3, 16, 6)
+    for n in range(600):
+        coll.upsert(ids=["status"], vectors=[states[n % 3]])
+        assert "status" in [h["id"] for h in coll.query(vector=states[n % 3], top_k=5)]
+
+
+def test_hnsw_finds_an_id_deleted_and_added_back_among_many():
+    xs = _gauss_rows(2000, 32, 11)
+    coll = vxdb.Database().create_collection("c", dimension=32, metric="cosine", index="hnsw")
+    coll.upsert(ids=[f"v{i}" for i in range(2000)], vectors=xs)
+    for _ in range(300):
+        coll.delete(["v7"])
+        coll.upsert(ids=["v7"], vectors=[xs[7]])
+        top = [h["id"] for h in coll.query(vector=xs[7], top_k=10)]
+        assert "v7" in top and len(set(top)) == 10
+
+
+def _gauss_rows(n, dim, seed, scale=None):
+    rng = random.Random(seed)
+    return [[rng.gauss(0, 1) * (scale(rng) if scale else 1.0) for _ in range(dim)] for _ in range(n)]
+
+
+def _recall(exact, approx, queries, k):
+    hit = 0
+    for q in queries:
+        truth = {h["id"] for h in exact.query(vector=q, top_k=k)}
+        got = [h["id"] for h in approx.query(vector=q, top_k=k)]
+        assert len(got) == len(set(got)) == k
+        hit += len(truth & set(got))
+    return hit / (len(queries) * k)
+
+
+def test_hnsw_resync_keeps_recall():
+    # Re-upserting a whole corpus with unchanged vectors (a re-sync job).
+    xs, qs = _gauss_rows(600, 32, 3), _gauss_rows(20, 32, 4)
+    ids = [str(i) for i in range(len(xs))]
+    db = vxdb.Database()
+    flat = db.create_collection("f", dimension=32, metric="cosine")
+    flat.upsert(ids=ids, vectors=xs)
+    hnsw = db.create_collection("h", dimension=32, metric="cosine", index="hnsw")
+    for _ in range(3):
+        hnsw.upsert(ids=ids, vectors=xs)
+        for k in (10, 100):
+            assert _recall(flat, hnsw, qs, k) >= 0.85
+
+
+@pytest.mark.parametrize("spread", [False, True])
+def test_hnsw_dot_recall(spread):
+    scale = (lambda rng: rng.lognormvariate(0.0, 0.5)) if spread else None
+    xs, qs = _gauss_rows(1000, 32, 5, scale), _gauss_rows(30, 32, 6)
+    ids = [str(i) for i in range(len(xs))]
+    db = vxdb.Database()
+    flat = db.create_collection("f", dimension=32, metric="dot")
+    hnsw = db.create_collection("h", dimension=32, metric="dot", index="hnsw")
+    flat.upsert(ids=ids, vectors=xs)
+    hnsw.upsert(ids=ids, vectors=xs)
+    assert _recall(flat, hnsw, qs, 10) >= 0.8
+
+
+def test_hnsw_reaches_outliers_around_a_hub():
+    dim = 40
+
+    def spoke(j):
+        v = [0.0] * dim
+        v[j] = 1.0 + 0.01 * j
+        return v
+
+    def outlier(a):
+        v = [0.0] * dim
+        for j in range(16, 32):
+            v[j] = 0.4 * (1.0 + 0.01 * j)
+        v[32 + a] = 10.0
+        return v
+
+    coll = vxdb.Database().create_collection("hub", dimension=dim, metric="l2", index="hnsw")
+    coll.upsert(ids=["hub"], vectors=[[0.0] * dim])
+    coll.upsert(ids=[f"s{j}" for j in range(32)], vectors=[spoke(j) for j in range(32)])
+    coll.upsert(ids=[f"x{a}" for a in range(8)], vectors=[outlier(a) for a in range(8)])
+    for a in range(8):
+        assert [h["id"] for h in coll.query(vector=outlier(a), top_k=1)] == [f"x{a}"]
+    assert len({h["id"] for h in coll.query(vector=[0.0] * dim, top_k=coll.count())}) == coll.count()
+
+
+def test_hnsw_dot_graph_reaches_every_vector():
+    coll = vxdb.Database().create_collection("mips", dimension=2, metric="dot", index="hnsw")
+    unit = [math.radians(d) for d in [30 + 0.75 * j for j in range(40)] + [0.5 + 0.25 * j for j in range(60)]]
+    vecs = [[2.0, 2.0]] + [[math.cos(r), math.sin(r)] for r in unit]
+    ids = [str(i) for i in range(len(vecs))]
+    coll.upsert(ids=ids, vectors=vecs)
+    truth = {ids[k] for k in sorted(range(len(vecs)), key=lambda k: -vecs[k][0])[:10]}
+    got = {h["id"] for h in coll.query(vector=[1.0, 0.0], top_k=10)}
+    assert len(truth & got) >= 8
+    assert len(coll.query(vector=[1.0, 0.0], top_k=100)) == 100
+
+
+def test_query_sees_a_document_another_handle_wrote(tmp_path):
+    first = vxdb.Database(path=str(tmp_path)).create_collection("c", dimension=3)
+    first.upsert(ids=["x"], vectors=[[1.0, 0.0, 0.0]])
+    second = vxdb.Database(path=str(tmp_path)).get_collection("c")
+    second.upsert(ids=["x"], vectors=[[1.0, 0.0, 0.0]], documents=["hello"])
+    assert first.query(vector=[1.0, 0.0, 0.0], top_k=1)[0]["document"] == "hello"
+
+
+def test_query_sees_a_document_another_process_wrote(tmp_path):
+    coll = vxdb.Database(path=str(tmp_path)).create_collection("c", dimension=2, metric="l2")
+    coll.upsert(ids=["x"], vectors=[[1.0, 0.0]])
+    writer = (
+        "import sys, vxdb\n"
+        "c = vxdb.Database(path=sys.argv[1]).get_collection('c')\n"
+        "c.upsert(ids=['x'], vectors=[[1.0, 0.0]], documents=['hello'])\n"
+    )
+    subprocess.run([sys.executable, "-c", writer, str(tmp_path)], check=True)
+    assert coll.query(vector=[1.0, 0.0], top_k=1)[0]["document"] == "hello"
 
 
 def test_get_collection():

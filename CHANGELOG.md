@@ -5,6 +5,61 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Both (agent recall and match, flat and HNSW search, HNSW upserts and deletes)
+
+### Changed
+
+- **Queries run faster at the same recall.** Measured in Docker on an M4 with
+  768-d embeddings (median of 3 runs, 0.6.4 measured in the same session),
+  at 100k vectors:
+  - Flat search goes from 99 to 194 QPS.
+  - HNSW goes from 845 to 1,186 QPS with recall@100 unchanged at 0.914. A
+    build runs at 1,521 vectors/s instead of 988, and reopening takes 65 s
+    instead of 101 s.
+  - Agent `recall` over 10k items drops from 555 to 243 µs at 384-d and
+    from 1,932 to 951 µs at 1536-d. Filtered `recall` is faster at every
+    size from 50 to 10k items.
+
+  The changes:
+  - Cosine reads each vector's stored inverse norm instead of recomputing it.
+  - Flat search keeps the best k in a bounded heap instead of sorting every
+    score, and sorts once when a query returns half the rows or more.
+  - The flat index keeps its vectors in one contiguous buffer.
+  - The NEON dot product runs 8 accumulators.
+  - HNSW prefetches each neighbor's vector before scoring it.
+
+  The costs:
+  - `add` takes 0.1 to 0.3 µs longer (up to 4%), because it stores the
+    vector's norm for later queries. At 10k items its slowest 1% went from
+    7.7 to 9.6 µs (384-d), within run-to-run noise but seen in 3 of 3 runs.
+  - A 100-item collection at 1536-d holds 128 KB more RAM (14% per item),
+    because the vector buffer grows by doubling. At 384-d it holds 128 KB
+    less. From 1k to 10k items, RAM per item moves between -4.5% and +3.4%.
+  - Flat reopen at 100k takes 7 ms longer (0.064 s).
+- **Scores can differ from 0.6.4 by a few ulp** (about 1e-7), because cosine
+  now uses stored norms. Exact ties between such scores can come back in a
+  different order.
+
+### Fixed
+
+- **HNSW returns an upserted id once, and churn no longer grows the graph.**
+  Upserting an existing id left its old node searchable, so a query could
+  return the id twice, once scored on its old vector. Now a changed vector
+  moves the id's own node, an id added back after a delete takes a deleted
+  node's slot, and an unchanged vector keeps its node. Re-embedding a 20k
+  corpus 3 times keeps recall@10 at 0.97 and queries at 67 µs, where 0.6.4
+  fell to 0.25 at 115 µs, and each re-sync takes 1.8 s instead of 2.7 s.
+- **HNSW fills the result list when most ids are deleted.** Search walks the
+  same nodes as 0.6.4. When deleted nodes leave fewer than `top_k` live hits,
+  it returns the nearest live nodes it passed. With 95% of 20k ids deleted,
+  recall@10 rises from 0.74 to 0.86 at the same speed, and no query comes
+  back short (0.6.4: 364 of 500). A query on a collection whose ids are all
+  deleted returns in 0.4 µs instead of 62 µs. Heavy deletes still cut
+  recall, as in 0.6.4: at 99% deleted, recall@10 is 0.41 (0.6.4: 0.19).
+  Reopening a persistent store rebuilds the graph without them.
+
 ## [0.6.4] - 2026-12-04
 
 Affects: Database (persistent queries with a large top_k), Both (thread-scaling test)
