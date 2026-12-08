@@ -586,8 +586,14 @@ impl Collection {
 
     /// Attach document text to the (already top-k) results in place.
     fn attach_documents(&self, results: &mut [SearchResult]) -> VexResult<()> {
-        // Always ask the store: another handle or process sharing it may have
-        // written a document this handle never saw.
+        // The keyword index holds every document this handle read or wrote.
+        // Another handle or process sharing the store may have written one it
+        // never saw, so skip the lookup only while nobody else has committed.
+        if let Some(storage) = &self.storage {
+            if self.text_index.is_empty() && storage.unchanged_since_open()? {
+                return Ok(());
+            }
+        }
         let ids: Vec<String> = results.iter().map(|r| r.id.clone()).collect();
         let docs = self.fetch_documents(&ids)?;
         for r in results.iter_mut() {
@@ -1698,6 +1704,72 @@ mod tests {
             })
             .unwrap();
             assert!(docs(&db).values().all(Option::is_none));
+        }
+    }
+
+    /// Whether a query for "x" asks SQLite. Writes a document through the
+    /// handle's own connection, behind the keyword index's back: the hit
+    /// carries it only when the query looked it up.
+    fn asks_sqlite(c: &mut Collection) -> bool {
+        let v = [1.0, 0.0, 0.0];
+        let mut save = |doc| {
+            let storage = c.storage.as_mut().unwrap();
+            storage.save_entry("x", &v, &HashMap::new(), doc).unwrap();
+            c.query(&v, 1).unwrap().remove(0)
+        };
+        let hit = save(Some("probe"));
+        assert_eq!(hit.id, "x");
+        save(None);
+        hit.document.is_some()
+    }
+
+    #[test]
+    fn test_collection_without_documents_skips_the_lookup() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("c");
+        {
+            let mut c = Collection::create_persistent(sample_config("c"), &path).unwrap();
+            c.upsert("x".into(), vec![1.0, 0.0, 0.0], HashMap::new())
+                .unwrap();
+            assert!(!asks_sqlite(&mut c), "after create");
+        }
+        let mut c = Collection::open(&path).unwrap();
+        assert!(!asks_sqlite(&mut c), "after reopen");
+
+        // The first document brings the lookup back; deleting it ends it.
+        c.upsert_with_doc("d".into(), vec![0.0, 1.0, 0.0], HashMap::new(), "")
+            .unwrap();
+        assert!(asks_sqlite(&mut c), "with a document");
+        drop(c);
+        let mut c = Collection::open(&path).unwrap();
+        assert!(asks_sqlite(&mut c), "with a document, after reopen");
+        c.delete("d").unwrap();
+        assert!(!asks_sqlite(&mut c), "after the last document is gone");
+    }
+
+    #[test]
+    fn test_document_from_another_handle_ends_the_skip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("c");
+        let v = vec![1.0, 0.0, 0.0];
+        let mut first = Collection::create_persistent(sample_config("c"), &path).unwrap();
+        first.upsert("x".into(), v.clone(), HashMap::new()).unwrap();
+        let mut second = Collection::open(&path).unwrap();
+        assert!(!asks_sqlite(&mut first));
+        assert_eq!(first.query(&v, 1).unwrap()[0].document, None);
+
+        second
+            .upsert_with_doc("x".into(), v.clone(), HashMap::new(), "hello")
+            .unwrap();
+        let hits = [
+            first.query(&v, 1).unwrap(),
+            first
+                .query_with_filter(&v, 1, &Filter::And(vec![]))
+                .unwrap(),
+            first.hybrid_query(&v, "hello", 1, 0.5).unwrap(),
+        ];
+        for hit in hits {
+            assert_eq!(hit[0].document.as_deref(), Some("hello"));
         }
     }
 

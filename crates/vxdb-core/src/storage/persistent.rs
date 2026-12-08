@@ -26,6 +26,15 @@ pub struct PersistentStorage {
     vectors: MmapVectorStorage,
     conn: Mutex<Connection>,
     base_path: PathBuf,
+    /// SQLite's `data_version` at open, read before any row.
+    opened_at: i64,
+}
+
+/// A number SQLite changes when another connection commits to this store.
+fn data_version(conn: &Connection) -> VexResult<i64> {
+    conn.prepare_cached("PRAGMA data_version")
+        .and_then(|mut s| s.query_row([], |r| r.get(0)))
+        .map_err(|e| VexError::Internal(e.to_string()))
 }
 
 impl PersistentStorage {
@@ -49,6 +58,7 @@ impl PersistentStorage {
         .map_err(|e| VexError::Internal(e.to_string()))?;
 
         Ok(Self {
+            opened_at: data_version(&conn)?,
             vectors,
             conn: Mutex::new(conn),
             base_path: path.to_path_buf(),
@@ -67,6 +77,7 @@ impl PersistentStorage {
         .map_err(|e| VexError::Internal(e.to_string()))?;
 
         Ok(Self {
+            opened_at: data_version(&conn)?,
             vectors,
             conn: Mutex::new(conn),
             base_path: path.to_path_buf(),
@@ -211,6 +222,7 @@ impl PersistentStorage {
     /// Fetch document text for the given ids. Rows with a NULL document, and
     /// ids that are absent, are omitted from the returned map.
     pub fn get_documents(&self, ids: &[String]) -> VexResult<HashMap<String, String>> {
+        let err = |e: rusqlite::Error| VexError::Internal(e.to_string());
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -218,32 +230,29 @@ impl PersistentStorage {
             .conn
             .lock()
             .map_err(|e| VexError::Internal(e.to_string()))?;
-        let mut map = HashMap::new();
-        // SQLite binds at most 32,766 parameters per statement (the default
-        // SQLITE_MAX_VARIABLE_NUMBER), so a large top_k needs several queries.
-        for chunk in ids.chunks(32_766) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let sql = format!(
-                "SELECT id, document FROM entries WHERE id IN ({}) AND document IS NOT NULL",
-                placeholders
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| VexError::Internal(e.to_string()))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-                    let id: String = row.get(0)?;
-                    let document: String = row.get(1)?;
-                    Ok((id, document))
-                })
-                .map_err(|e| VexError::Internal(e.to_string()))?;
-
-            for row in rows {
-                let (id, document) = row.map_err(|e| VexError::Internal(e.to_string()))?;
-                map.insert(id, document);
+        // One read transaction, so every id comes from the same snapshot.
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        let mut stmt = tx
+            .prepare_cached("SELECT document FROM entries WHERE id = ?1 AND document IS NOT NULL")
+            .map_err(err)?;
+        let mut map = HashMap::with_capacity(ids.len());
+        for id in ids {
+            let mut rows = stmt.query([id]).map_err(err)?;
+            if let Some(row) = rows.next().map_err(err)? {
+                map.insert(id.clone(), row.get(0).map_err(err)?);
             }
         }
         Ok(map)
+    }
+
+    /// Whether this handle made every commit since it opened, so the rows it
+    /// read at open plus its own writes are all there is.
+    pub fn unchanged_since_open(&self) -> VexResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| VexError::Internal(e.to_string()))?;
+        Ok(data_version(&conn)? == self.opened_at)
     }
 
     pub fn path(&self) -> &Path {
@@ -375,6 +384,40 @@ mod tests {
             })
             .unwrap();
         assert_eq!(a, Some((5, vec![6.0, 0.0])));
+    }
+
+    #[test]
+    fn test_unchanged_since_open_tracks_other_connections() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("coll");
+        let none = HashMap::new();
+        let mut a = PersistentStorage::create(&path, 2).unwrap();
+        // Own commits, enough to pass SQLite's 1,000-page checkpoint 4 times.
+        let big = HashMap::from([("k".into(), serde_json::json!("x".repeat(4000)))]);
+        for i in 0..4 {
+            let batch: Vec<_> = (0..1000)
+                .map(|j| (format!("{i}-{j}"), vec![1.0, 0.0], big.clone(), None))
+                .collect();
+            a.save_batch(&batch).unwrap();
+        }
+        a.delete_entry("0-0").unwrap();
+        assert!(a.unchanged_since_open().unwrap());
+
+        // Another connection that reads and closes changes nothing.
+        let mut b = PersistentStorage::open(&path).unwrap();
+        assert_eq!(b.rows().unwrap().len(), 3999);
+        drop(PersistentStorage::open(&path).unwrap());
+        assert!(a.unchanged_since_open().unwrap());
+        assert!(b.unchanged_since_open().unwrap());
+
+        // A commit counts from open, even when it lands before the first check.
+        let c = PersistentStorage::open(&path).unwrap();
+        b.save_entry("x", &[1.0, 0.0], &none, None).unwrap();
+        assert!(!a.unchanged_since_open().unwrap());
+        assert!(!c.unchanged_since_open().unwrap());
+        assert!(b.unchanged_since_open().unwrap());
+        // It stays changed: this handle never learns what the commit held.
+        assert!(!a.unchanged_since_open().unwrap());
     }
 
     #[test]

@@ -5,6 +5,29 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Database (persistent search)
+
+### Changed
+
+- **Searching a persistent collection without documents no longer asks SQLite
+  for document text.** Measured in Docker on an M4 laptop with 100k 768-d
+  vectors, HNSW defaults, median of 5 runs, same hits and scores:
+
+  | no documents | 0.6.6 | now |
+  |---|---|---|
+  | QPS, `top_k=100` ↑ | 1,389 | 1,756 |
+  | QPS, `top_k=100`, 4 threads ↑ | 4,567 | 5,941 |
+  | first query after open, `top_k=10` ↓ | 924 µs | 805 µs |
+
+  If another process or handle writes to the collection, searches go back to
+  asking SQLite until you reopen it, so you still get documents written
+  elsewhere.
+- Searches that return documents reuse one SQL statement instead of building a
+  new one per query: 1,267 QPS instead of 1,211 at `top_k=100`, close to the
+  run-to-run spread.
+
 ## [0.6.6] - 2026-12-08
 
 Affects: Database (persistent HNSW open)
