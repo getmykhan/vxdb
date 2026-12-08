@@ -212,7 +212,18 @@ Every result returns `{"id", "score", "metadata", "document"}`.
 
 ### The persistence stack
 
-`path=` turns on three layers: vectors in a memory-mapped file, metadata and documents in SQLite, and a write-ahead log that replays on open for crash recovery. The entire hot path (distance computation, HNSW traversal, BM25 scoring, mmap I/O) is pure Rust, called from Python via PyO3 with no serialization and no subprocess. Search releases the GIL, so concurrent queries run in parallel across cores.
+`path=` turns on three layers: vectors in a memory-mapped file, metadata and documents in SQLite, and a write-ahead log that replays on open for crash recovery. HNSW collections also keep a copy of their graph in `index.vxs`, so open loads the graph instead of rebuilding it from the stored vectors. That file is a cache: open checks it against the stored rows, patches in what changed since it was written, and rebuilds when it is missing, stale or from another store. The entire hot path (distance computation, HNSW traversal, BM25 scoring, mmap I/O) is pure Rust, called from Python via PyO3 with no serialization and no subprocess. Search releases the GIL, so concurrent queries run in parallel across cores.
+
+### Closing
+
+```python
+with vxdb.Database(path="./my_data") as db:
+    docs = db.get_collection("docs")
+    docs.upsert(ids=["d"], vectors=[[0.7, 0.8, ...]])
+# closed: each HNSW graph is saved, and the next open loads it
+```
+
+`db.close()` does the same without `with`. vxdb also closes every open database when the interpreter exits, so a script that never calls `close()` still saves its graphs. Calls after close raise an error. A process killed before close loses no data. The next open starts from the last saved graph and adds the rows written since, or rebuilds the graph from the stored vectors when too much changed.
 
 ### Attaching an embedder
 
@@ -365,12 +376,39 @@ results = collection.hybrid_query(
 | **Sparse vectors**               | No                          | Yes                         | Yes                     | Yes                       | Yes           | Yes                     | No                          | No            |
 | **Multi-vector queries**         | No                          | Yes                         | No                      | Yes                       | No            | No                      | No                          | No            |
 | **Metadata filtering**           | **10 operators**            | Structured filters          | Yes                     | Yes                       | Yes           | Yes                     | Yes                         | No            |
-| **Persistence**                  | **mmap + SQLite + WAL**     | Custom engine               | SQLite                  | Gridstore                 | Cloud         | RocksDB                 | LSM                         | Manual        |
+| **Persistence**                  | **mmap + SQLite + WAL + HNSW graph** | Custom engine               | SQLite                  | Gridstore                 | Cloud         | RocksDB                 | LSM                         | Manual        |
 | **Crash recovery**               | **WAL**                     | Yes                         | Yes (v1.0)              | Yes                       | Yes           | Yes                     | Yes                         | No            |
 | **Quantization**                 | No (planned)                | FP16, INT8, INT4, RaBitQ    | No                      | Scalar/PQ                 | Yes           | Yes                     | PQ/BQ                       | PQ/SQ         |
 | **Docker image**                 | ~145 MB                     | N/A (no server)             | ~200 MB+                | ~100 MB                   | No            | ~1 GB+                  | ~300 MB+                    | No            |
 | **Runs offline**                 | **Yes**                     | Yes                         | Yes                     | Yes                       | No            | Yes                     | Yes                         | Yes           |
 | **License**                      | **Apache 2.0**              | Apache 2.0                  | Apache 2.0              | Apache 2.0                | Proprietary   | Apache 2.0              | BSD-3                       | MIT           |
+
+### Measured at 100,000 vectors
+
+Each engine ran in its own Docker container on an M4 Mac mini (10 cores) in December 2026. The data is 100,000 arXiv title embeddings (InstructorXL, 768-d) with 1,000 held-out queries: cosine, top-100, one query thread, median of 3 runs. Every HNSW engine used m=16 and ef_construction=200. The vxdb rows are 0.6.6.
+
+**HNSW (approximate)**, ef_search=150 for every engine:
+
+| Engine                             | Recall@100 ↑ | QPS ↑     | p99 ms ↓ | Insert vec/s ↑ | Reopen s ↓ |
+| ---------------------------------- | ------------ | --------- | -------- | -------------- | ---------- |
+| vxdb                               | 0.914        | 1,396     | 1.11     | 1,819          | 0.057      |
+| zvec 0.8.1                         | 0.955        | 1,396     | 1.18     | 3,772          | **0.007**  |
+| Qdrant Edge 0.9.0 (beta)           | **0.956**    | 1,002     | 1.87     | 3,500          | 0.096      |
+| Chroma 1.5.9                       | 0.942        | 538       | 2.93     | 2,234          | 0.079      |
+| FAISS 1.16.1 (library, in-memory)  | 0.950        | **1,772** | **0.72** | **4,717**      | n/a        |
+
+At the same ef_search, vxdb finds fewer of the true top 100. Raising vxdb's ef_search to 300 lifts recall@100 to 0.960 at 876 QPS (p99 1.64 ms), so at equal recall zvec and Qdrant Edge answer faster. vxdb still runs about twice Chroma's speed at Chroma's recall. vxdb builds the graph on one thread. turbovec 1.1.2 reaches 2,801 QPS at 0.958 recall by storing 4-bit codes and using 3.7 cores per query, so it sits on a different trade-off.
+
+**Exact search** (recall 1.000 for every engine):
+
+| Engine                         | QPS ↑   | p99 ms ↓ | Cores per query | Insert vec/s ↑ | Reopen s ↓ |
+| ------------------------------ | ------- | -------- | --------------- | -------------- | ---------- |
+| vxdb flat                      | **195** | **8.97** | 1.0             | 202,557        | 0.059      |
+| Qdrant Edge flat               | 172     | 9.33     | 1.0             | 43,788         | 0.122      |
+| FAISS IndexFlat (library)      | 153     | 11.21    | 8.2             | **903,743**    | n/a        |
+| zvec flat                      | 83      | 15.97    | 1.0             | 40,184         | **0.021**  |
+| LanceDB 0.42.1 (no index)      | 29      | 49.71    | 7.0             | 268,781        | 0.036      |
+| sqlite-vec 0.1.9               | 10      | 132.47   | 1.0             | 17,719         | 0.092      |
 
 ## API Reference
 
@@ -404,6 +442,7 @@ db.create_collection(name, dimension, metric="cosine", index="flat")
 db.get_collection(name)
 db.list_collections()
 db.delete_collection(name)
+db.close()                            # save HNSW graphs; with-blocks and interpreter exit call it
 
 # Collection
 collection.upsert(ids, vectors, metadata=None, documents=None)
@@ -489,7 +528,7 @@ vxdb/
 - ~~SIMD-accelerated distance computation~~ **Done** (v0.5.1: NEON on arm64, AVX2 on x86_64)
 - Quantization (int8/binary) for reduced memory
 - GPU acceleration (CUDA/Metal)
-- HNSW graph serialization (fast restart for large indexes)
+- ~~HNSW graph serialization (fast restart for large indexes)~~ **Done** (v0.6.6: `index.vxs`, a 100k collection reopens in 0.07 s instead of 64 s)
 - Streaming upsert for large datasets
 - Sparse vector support
 - gRPC API

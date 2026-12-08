@@ -9,7 +9,16 @@ use crate::error::{VexError, VexResult};
 use crate::storage::mmap::MmapVectorStorage;
 use crate::types::{Metadata, VectorData};
 
-type StoredEntry = (String, VectorData, Metadata, Option<String>);
+/// id, slot, metadata JSON, document.
+pub type StoredRow = (String, u32, String, Option<String>);
+
+/// id, slot, vector, metadata, document.
+type StoredEntry = (String, u32, VectorData, Metadata, Option<String>);
+
+/// A `vectors.vex` index as the u32 slot a saved graph records.
+fn slot(i: usize) -> VexResult<u32> {
+    u32::try_from(i).map_err(|_| VexError::Internal(format!("vector slot {i} is past u32")))
+}
 
 /// Per-collection persistent storage combining mmap vectors + SQLite metadata.
 /// The SQLite Connection is wrapped in a Mutex for thread safety (Send + Sync).
@@ -70,28 +79,34 @@ impl PersistentStorage {
         vector: &[f32],
         metadata: &Metadata,
         document: Option<&str>,
-    ) -> VexResult<()> {
+    ) -> VexResult<u32> {
         let vector_idx = self.vectors.append(vector)?;
         let meta_json = serde_json::to_string(metadata)?;
 
-        let conn = self.conn.lock().map_err(|e| VexError::Internal(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| VexError::Internal(e.to_string()))?;
         conn.execute(
             "INSERT OR REPLACE INTO entries (id, vector_idx, metadata, document) VALUES (?1, ?2, ?3, ?4)",
             params![id, vector_idx as i64, meta_json, document],
         )
         .map_err(|e| VexError::Internal(e.to_string()))?;
 
-        Ok(())
+        slot(vector_idx)
     }
 
     pub fn save_batch(
         &mut self,
         entries: &[(String, VectorData, Metadata, Option<String>)],
-    ) -> VexResult<()> {
+    ) -> VexResult<Vec<u32>> {
         let vectors: Vec<Vec<f32>> = entries.iter().map(|(_, v, _, _)| v.clone()).collect();
         let indices = self.vectors.append_batch(&vectors)?;
 
-        let conn = self.conn.lock().map_err(|e| VexError::Internal(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| VexError::Internal(e.to_string()))?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| VexError::Internal(e.to_string()))?;
@@ -105,50 +120,82 @@ impl PersistentStorage {
             .map_err(|e| VexError::Internal(e.to_string()))?;
         }
 
-        tx.commit()
-            .map_err(|e| VexError::Internal(e.to_string()))?;
-        Ok(())
+        tx.commit().map_err(|e| VexError::Internal(e.to_string()))?;
+        indices.into_iter().map(slot).collect()
     }
 
     pub fn delete_entry(&self, id: &str) -> VexResult<bool> {
-        let conn = self.conn.lock().map_err(|e| VexError::Internal(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| VexError::Internal(e.to_string()))?;
         let affected = conn
             .execute("DELETE FROM entries WHERE id = ?1", params![id])
             .map_err(|e| VexError::Internal(e.to_string()))?;
         Ok(affected > 0)
     }
 
-    /// Pass every stored (id, vector, metadata, document) to `f`, reading one
-    /// vector at a time.
-    pub fn for_each_entry(&self, mut f: impl FnMut(StoredEntry) -> VexResult<()>) -> VexResult<()> {
-        let rows: Vec<_> = {
-            let conn = self.conn.lock().map_err(|e| VexError::Internal(e.to_string()))?;
-            let mut stmt = conn
-                .prepare("SELECT id, vector_idx, metadata, document FROM entries")
-                .map_err(|e| VexError::Internal(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let id: String = row.get(0)?;
-                    let vector_idx: i64 = row.get(1)?;
-                    let meta_json: String = row.get(2)?;
-                    let document: Option<String> = row.get(3)?;
-                    Ok((id, vector_idx, meta_json, document))
-                })
-                .map_err(|e| VexError::Internal(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| VexError::Internal(e.to_string()))?;
-            rows
-        };
+    /// Every row as (id, slot, metadata JSON, document), without its vector.
+    pub fn rows(&self) -> VexResult<Vec<StoredRow>> {
+        let mut rows = Vec::new();
+        self.for_each_row(|r| {
+            rows.push(r);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
 
+    /// Pass each row (id, slot, metadata JSON, document) to `f` as the query
+    /// returns it, so one row's text is in memory at a time. The connection
+    /// stays locked: `f` must not call back into this storage.
+    pub fn for_each_row(&self, mut f: impl FnMut(StoredRow) -> VexResult<()>) -> VexResult<()> {
+        let err = |e: rusqlite::Error| VexError::Internal(e.to_string());
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| VexError::Internal(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT id, vector_idx, metadata, document FROM entries")
+            .map_err(err)?;
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let vector_idx: i64 = row.get(1).map_err(err)?;
+            let at = usize::try_from(vector_idx)
+                .map_err(|_| VexError::Internal(format!("bad vector_idx {vector_idx}")))?;
+            let id = row.get(0).map_err(err)?;
+            f((
+                id,
+                slot(at)?,
+                row.get(2).map_err(err)?,
+                row.get(3).map_err(err)?,
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Pass every stored (id, slot, vector, metadata, document) to `f`, reading
+    /// one vector at a time.
+    pub fn for_each_entry(&self, mut f: impl FnMut(StoredEntry) -> VexResult<()>) -> VexResult<()> {
+        let rows = self.rows()?;
         // Map once, after the SELECT: a writer appends each vector before it
         // inserts the row, so this mapping covers every row just read.
         let mmap = self.vectors.map()?;
-        for (id, vector_idx, meta_json, document) in rows {
-            let vector = self.vectors.read(&mmap, vector_idx as usize)?;
+        for (id, slot, meta_json, document) in rows {
+            let vector = self.vectors.read(&mmap, slot as usize)?;
             let metadata: Metadata = serde_json::from_str(&meta_json)?;
-            f((id, vector, metadata, document))?;
+            f((id, slot, vector, metadata, document))?;
         }
         Ok(())
+    }
+
+    /// Run `f` with a reader from slot to vector (`None` past the end). Call
+    /// it after reading rows, so the mapping covers every row read.
+    pub fn with_vector_reader<R>(
+        &self,
+        f: impl FnOnce(&dyn Fn(u32) -> Option<Vec<f32>>) -> R,
+    ) -> VexResult<R> {
+        let mmap = self.vectors.map()?;
+        Ok(f(&|slot| self.vectors.read(&mmap, slot as usize).ok()))
     }
 
     #[cfg(test)]
@@ -167,7 +214,10 @@ impl PersistentStorage {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.conn.lock().map_err(|e| VexError::Internal(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| VexError::Internal(e.to_string()))?;
         let mut map = HashMap::new();
         // SQLite binds at most 32,766 parameters per statement (the default
         // SQLITE_MAX_VARIABLE_NUMBER), so a large top_k needs several queries.
@@ -228,14 +278,14 @@ mod tests {
             let entries = store.load_all().unwrap();
             assert_eq!(entries.len(), 2);
 
-            let a = entries.iter().find(|(id, _, _, _)| id == "a").unwrap();
-            assert_eq!(a.1, vec![1.0, 2.0, 3.0]);
-            assert_eq!(a.2["color"], "red");
-            assert_eq!(a.3.as_deref(), Some("hello world"));
+            let a = entries.iter().find(|(id, _, _, _, _)| id == "a").unwrap();
+            assert_eq!(a.2, vec![1.0, 2.0, 3.0]);
+            assert_eq!(a.3["color"], "red");
+            assert_eq!(a.4.as_deref(), Some("hello world"));
 
-            let b = entries.iter().find(|(id, _, _, _)| id == "b").unwrap();
-            assert_eq!(b.1, vec![4.0, 5.0, 6.0]);
-            assert!(b.3.is_none());
+            let b = entries.iter().find(|(id, _, _, _, _)| id == "b").unwrap();
+            assert_eq!(b.2, vec![4.0, 5.0, 6.0]);
+            assert!(b.4.is_none());
         }
     }
 
@@ -254,7 +304,7 @@ mod tests {
 
         let entries = store.load_all().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].1, vec![3.0, 4.0]);
+        assert_eq!(entries[0].2, vec![3.0, 4.0]);
     }
 
     #[test]
@@ -300,14 +350,48 @@ mod tests {
     }
 
     #[test]
+    fn test_save_returns_slots() {
+        // The slot names the exact vector a row points at, so a saved graph
+        // can tell which rows changed since it was written.
+        let tmp = TempDir::new().unwrap();
+        let mut store = PersistentStorage::create(&tmp.path().join("coll"), 2).unwrap();
+        let e = HashMap::new();
+        assert_eq!(store.save_entry("a", &[1.0, 0.0], &e, None).unwrap(), 0);
+        assert_eq!(store.save_entry("b", &[2.0, 0.0], &e, None).unwrap(), 1);
+        assert_eq!(store.save_entry("c", &[3.0, 0.0], &e, None).unwrap(), 2);
+        let batch = vec![
+            ("d".into(), vec![4.0, 0.0], HashMap::new(), None),
+            ("e".into(), vec![5.0, 0.0], HashMap::new(), None),
+        ];
+        assert_eq!(store.save_batch(&batch).unwrap(), vec![3, 4]);
+        assert_eq!(store.save_entry("a", &[6.0, 0.0], &e, None).unwrap(), 5);
+        let mut a = None;
+        store
+            .for_each_entry(|(id, slot, v, _, _)| {
+                if id == "a" {
+                    a = Some((slot, v));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(a, Some((5, vec![6.0, 0.0])));
+    }
+
+    #[test]
     fn test_get_documents_batch() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("coll");
 
         let mut store = PersistentStorage::create(&path, 2).unwrap();
-        store.save_entry("a", &[1.0, 2.0], &HashMap::new(), Some("doc a")).unwrap();
-        store.save_entry("b", &[3.0, 4.0], &HashMap::new(), None).unwrap();
-        store.save_entry("c", &[5.0, 6.0], &HashMap::new(), Some("doc c")).unwrap();
+        store
+            .save_entry("a", &[1.0, 2.0], &HashMap::new(), Some("doc a"))
+            .unwrap();
+        store
+            .save_entry("b", &[3.0, 4.0], &HashMap::new(), None)
+            .unwrap();
+        store
+            .save_entry("c", &[5.0, 6.0], &HashMap::new(), Some("doc c"))
+            .unwrap();
 
         let docs = store
             .get_documents(&["a".to_string(), "b".to_string(), "missing".to_string()])
@@ -327,7 +411,14 @@ mod tests {
         let ids: Vec<String> = (0..40_000).map(|i| i.to_string()).collect();
         let batch: Vec<_> = ids
             .iter()
-            .map(|id| (id.clone(), vec![0.0, 0.0], HashMap::new(), Some(format!("doc {id}"))))
+            .map(|id| {
+                (
+                    id.clone(),
+                    vec![0.0, 0.0],
+                    HashMap::new(),
+                    Some(format!("doc {id}")),
+                )
+            })
             .collect();
         store.save_batch(&batch).unwrap();
 

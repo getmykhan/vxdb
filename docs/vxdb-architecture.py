@@ -35,7 +35,7 @@ CORE = [("HNSW index", "approximate ANN"), ("Flat index", "exact search"),
         ("Hybrid search", "rank fusion, RRF k=60"), ("Metadata filter", "10 operators")]
 HYB = 4
 STORE = [("mmap vectors", "vectors.vex", "cyl"), ("SQLite", "store.db, metadata", "cyl"),
-         ("Write-ahead log", "vxdb.wal", "doc")]
+         ("Write-ahead log", "vxdb.wal", "doc"), ("Graph snapshot", "index.vxs, HNSW", "doc")]
 FACTS = [("1.5 MB", "native wheel"), ("0", "Python dependencies"), ("<10 ms", "to start")]
 TAG = "The vector database that fits in your pocket. Fast enough to be memory in the loop."
 PERSIST = "persist: Database(path=...)"
@@ -162,10 +162,10 @@ def A():
                  else R(x, y, nw, nh, 10, card, bd, 1, "A_sh"))
         b += [T(x + 18, y + 30, t, 14.5, ink, S, 600), T(x + 18, y + 51, s, 12, sec, M)]
     b.append(gl(py + ph / 2 + 4, "RUST CORE"))
-    sy, sh, sw_, sg, by = 778, 84, 200, 52, 742
-    sxs = [CX - (3 * sw_ + 2 * sg) / 2 + i * (sw_ + sg) for i in range(3)]
+    sy, sh, sw_, sg, by, n = 778, 84, 190, 48, 742, len(STORE)
+    sxs = [CX - (n * sw_ + (n - 1) * sg) / 2 + i * (sw_ + sg) for i in range(n)]
     scx = [x + sw_ / 2 for x in sxs]
-    b += [P(f"M{CX},{py + ph} V{by}", line, 1, "4 4"), P(f"M{scx[0]},{by} H{scx[2]}", line, 1, "4 4")]
+    b += [P(f"M{CX},{py + ph} V{by}", line, 1, "4 4"), P(f"M{scx[0]},{by} H{scx[-1]}", line, 1, "4 4")]
     b += [P(f"M{cx},{by} V{sy - 1}", line, 1, "4 4", end="A_m") for cx in scx]
     b.append(pill(CX, 721, PERSIST, 11, M, sec, bg, bd))
     for (t, s, k), x in zip(STORE, sxs):

@@ -11,7 +11,20 @@ The ``embedding_function`` may be an :class:`vxdb.EmbeddingFunction` instance or
 any plain callable ``list[str] -> list[list[float]]``.
 """
 
+import atexit
+import weakref
+
 from vxdb._vxdb import Database as _NativeDatabase
+
+# Persistent databases still open, closed at interpreter exit so each saves
+# its HNSW graphs. Weak: a database the program dropped already closed itself.
+_open_databases = weakref.WeakSet()
+
+
+@atexit.register
+def _close_open_databases():
+    for db in list(_open_databases):
+        db.close()
 
 
 def _embed(embedding_function, texts):
@@ -88,6 +101,21 @@ class Database:
     def __init__(self, path=None):
         self._native = _NativeDatabase(path)
         self._embedders = {}
+        if path is not None:
+            _open_databases.add(self)
+
+    def close(self):
+        """Save each HNSW collection's graph, so the next open loads it instead
+        of rebuilding, then refuse further calls. Idempotent. Runs on leaving a
+        ``with`` block and at interpreter exit."""
+        self._native.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
     def create_collection(
         self,

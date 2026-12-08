@@ -1,5 +1,6 @@
 """End-to-end tests for vxdb embedded mode (PyO3 bindings)."""
 
+import json
 import math
 import random
 import subprocess
@@ -746,3 +747,112 @@ def test_concurrent_first_runs_create_one_collection(tmp_path):
     path = str(tmp_path / "db")
     _run_writers(path, procs=6, per=20)
     _assert_every_vector(path, procs=6, per=20)
+
+
+# Database.close(), `with`, atexit: HNSW graphs saved as index.vxs.
+
+
+def _hnsw_store(path, n=500, dim=16):
+    rng = random.Random(0)
+    vecs = [[rng.uniform(-1, 1) for _ in range(dim)] for _ in range(n)]
+    db = vxdb.Database(path=str(path))
+    c = db.create_collection("c", dimension=dim, metric="l2", index="hnsw")
+    c.upsert(ids=[f"v{i}" for i in range(n)], vectors=vecs)
+    return db, c, vecs
+
+
+def _top5(c, queries):
+    return [[(h["id"], h["score"]) for h in c.query(vector=q, top_k=5)] for q in queries]
+
+
+def test_close_then_reopen_keeps_results(tmp_path):
+    rng = random.Random(1)
+    queries = [[rng.uniform(-1, 1) for _ in range(16)] for _ in range(20)]
+    with vxdb.Database(path=str(tmp_path)) as db:
+        db.create_collection("c", dimension=16, metric="l2", index="hnsw")
+        c = db.get_collection("c")
+        vecs = [[rng.uniform(-1, 1) for _ in range(16)] for _ in range(500)]
+        c.upsert(ids=[f"v{i}" for i in range(500)], vectors=vecs)
+        before = _top5(c, queries)
+    assert (tmp_path / "collections" / "c" / "index.vxs").exists()
+    with vxdb.Database(path=str(tmp_path)) as db:
+        assert _top5(db.get_collection("c"), queries) == before
+
+
+def test_calls_after_close_raise(tmp_path):
+    db, c, vecs = _hnsw_store(tmp_path, n=10)
+    db.close()
+    db.close()
+    with pytest.raises(Exception, match="closed"):
+        c.upsert(ids=["x"], vectors=[vecs[0]])
+    with pytest.raises(Exception, match="closed"):
+        c.query(vector=vecs[0], top_k=1)
+    with pytest.raises(Exception, match="closed"):
+        db.get_collection("c")
+
+
+def test_close_survives_unwritable_dir(tmp_path):
+    # A directory where index.vxs goes makes the write fail for any user,
+    # root included (chmod doesn't stop root, and the Docker gate runs as root).
+    db, c, vecs = _hnsw_store(tmp_path)
+    blocker = tmp_path / "collections" / "c" / "index.vxs"
+    blocker.mkdir()
+    assert db.close() is None
+    assert blocker.is_dir()
+    with vxdb.Database(path=str(tmp_path)) as db:
+        c = db.get_collection("c")
+        assert c.count() == 500
+        assert [c.query(vector=v, top_k=1)[0]["id"] for v in vecs[:20]] == [f"v{i}" for i in range(20)]
+
+
+def test_two_handles_same_path(tmp_path):
+    a = vxdb.Database(path=str(tmp_path))
+    ca = a.create_collection("c", dimension=4, metric="l2", index="hnsw")
+    b = vxdb.Database(path=str(tmp_path))
+    cb = b.get_collection("c")
+    ca.upsert(ids=[f"a{i}" for i in range(5)], vectors=[[float(i), 0, 0, 1] for i in range(5)])
+    cb.upsert(ids=[f"b{i}" for i in range(50)], vectors=[[0, float(i), 0, 1] for i in range(50)])
+    a.close()
+    b.close()
+    with vxdb.Database(path=str(tmp_path)) as db:
+        c = db.get_collection("c")
+        assert c.count() == 55
+        assert c.query(vector=[3.0, 0, 0, 1], top_k=1)[0]["id"] == "a3"
+        assert c.query(vector=[0, 40.0, 0, 1], top_k=1)[0]["id"] == "b40"
+
+
+def test_atexit_saves(tmp_path):
+    code = f"""
+import random, vxdb
+db = vxdb.Database(path={str(tmp_path)!r})
+c = db.create_collection("c", dimension=8, metric="l2", index="hnsw")
+c.upsert(ids=[f"v{{i}}" for i in range(500)], vectors=[[random.random() for _ in range(8)] for _ in range(500)])
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+    assert (tmp_path / "collections" / "c" / "index.vxs").exists()
+
+
+def test_atexit_saves_collection_only_reference(tmp_path):
+    code = f"""
+import random, vxdb
+c = vxdb.Database(path={str(tmp_path)!r}).create_collection("c", dimension=8, metric="l2", index="hnsw")
+c.upsert(ids=[f"v{{i}}" for i in range(500)], vectors=[[random.random() for _ in range(8)] for _ in range(500)])
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+    assert (tmp_path / "collections" / "c" / "index.vxs").exists()
+
+
+def test_store_from_065_gains_snapshot(tmp_path):
+    db, c, vecs = _hnsw_store(tmp_path)
+    before = _top5(c, vecs[:20])
+    db.close()
+    coll = tmp_path / "collections" / "c"
+    (coll / "index.vxs").unlink()
+    cfg = json.loads((coll / "config.json").read_text())
+    del cfg["uid"]
+    (coll / "config.json").write_text(json.dumps(cfg))
+
+    with vxdb.Database(path=str(tmp_path)) as db:
+        assert _top5(db.get_collection("c"), vecs[:20]) == before
+    assert len(json.loads((coll / "config.json").read_text())["uid"]) == 32
+    assert (coll / "index.vxs").exists()

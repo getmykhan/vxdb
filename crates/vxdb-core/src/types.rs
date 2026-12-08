@@ -41,6 +41,10 @@ pub struct CollectionConfig {
     pub dimension: usize,
     pub metric: DistanceMetricKind,
     pub index_kind: IndexKind,
+    /// 32 hex characters, random per create. A snapshot from an earlier
+    /// collection at the same path carries a different one.
+    #[serde(default)]
+    pub uid: String,
 }
 
 impl CollectionConfig {
@@ -50,6 +54,7 @@ impl CollectionConfig {
             dimension,
             metric: DistanceMetricKind::Cosine,
             index_kind: IndexKind::Flat,
+            uid: String::new(),
         }
     }
 
@@ -100,9 +105,24 @@ mod tests {
     #[test]
     fn test_search_result_ordering() {
         let mut results = vec![
-            SearchResult { id: "a".into(), score: 0.8, metadata: HashMap::new(), document: None },
-            SearchResult { id: "b".into(), score: 0.95, metadata: HashMap::new(), document: None },
-            SearchResult { id: "c".into(), score: 0.6, metadata: HashMap::new(), document: None },
+            SearchResult {
+                id: "a".into(),
+                score: 0.8,
+                metadata: HashMap::new(),
+                document: None,
+            },
+            SearchResult {
+                id: "b".into(),
+                score: 0.95,
+                metadata: HashMap::new(),
+                document: None,
+            },
+            SearchResult {
+                id: "c".into(),
+                score: 0.6,
+                metadata: HashMap::new(),
+                document: None,
+            },
         ];
         results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
         assert_eq!(results[0].id, "b");

@@ -5,6 +5,58 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Database (persistent HNSW open)
+
+### Added
+
+- `Database.close()` saves each HNSW graph to `collections/<name>/index.vxs`
+  and frees the database's memory and files. A `with vxdb.Database(path=...)
+  as db:` block closes on exit, and interpreter exit closes any database still
+  open. Calls on a closed database raise an error.
+
+### Changed
+
+- **Reopening a persistent HNSW collection loads the saved graph instead of
+  rebuilding it.** Measured in Docker on an M4 with 768-d embeddings, 0.6.5
+  measured in the same session:
+
+  | vectors | 0.6.5 open ↓ | open now ↓ |
+  |---|---|---|
+  | 10k | 2.0 s | 0.006 s |
+  | 100k | 64 s | 0.06 s |
+  | 100k with metadata and documents | 69 s | 0.41 s |
+  | 1M | 1,045 s | 1.35 s |
+
+  The 1M row is a median of 3 opens. Its 0.6.5 figure and the documents row
+  come from earlier sessions on the same machine. Documents still get re-tokenized for BM25 at
+  every open, which is most of the 0.41 s.
+
+  Results don't change: the same writes through 0.6.5 and this release return
+  the same top-10 ids and scores, to the bit, for l2, cosine and dot.
+- Rows written after the last save join the graph at the next open. When 20%
+  of the graph was deleted, 10% was moved, or more than 10% of the rows need
+  adding, the open rebuilds the graph and saves it.
+- HNSW keeps its graph in flat arrays instead of one object per node. At 100k
+  vectors, search runs at 1,415 QPS instead of 1,203, p99 latency drops from
+  1.46 to 1.14 ms, and a build runs at 1,825 vectors/s instead of 1,531.
+  Recall@100 stays at 0.914. Single-row upserts on a persistent 100k store
+  take 1,116 µs instead of 1,349 (p50) and 1,735 µs instead of 3,340 (p99).
+  An open peaks at 630 MB instead of 663 to 796 MB.
+- **The first open after upgrading rebuilds once**, because 0.6.5 stores have
+  no `index.vxs`. It takes as long as a 0.6.5 open (827 s at 1M), then saves
+  the graph.
+
+  The costs:
+  - `index.vxs` adds 5.4% to a store: 16 MB at 100k, 160 MB at 1M.
+  - `close()` takes 3.4 ms at 10k, 15.5 ms at 100k and 0.24 s at 1M. At 1M it
+    holds up to 172 MB more while it writes.
+  - A process killed before `close()` loses no data. If the saved graph is
+    missing or too far behind, the next open rebuilds like 0.6.5 did (55 s at
+    100k).
+  - The wheel grows by about 56 KB (3.5%).
+
 ## [0.6.5] - 2026-12-06
 
 Affects: Both (agent recall and match, flat and HNSW search, HNSW upserts and deletes)

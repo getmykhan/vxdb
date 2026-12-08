@@ -1,18 +1,19 @@
-use std::collections::{BinaryHeap, HashMap};
 use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::distance::Metric;
 use crate::error::{VexError, VexResult};
+use crate::storage::snapshot::{f32s, le_bytes_f32, le_bytes_u32, u32s, SectionKind, Snapshot};
 use crate::types::{Metadata, SearchResult, VectorData};
 
-use super::VectorIndex;
+use super::{Sections, SnapshotMeta, VectorIndex};
 
 #[derive(Clone, Copy)]
 struct Candidate {
-    idx: usize,
+    idx: u32,
     distance: f32,
 }
 
@@ -91,11 +92,12 @@ impl VisitedList {
 
     /// Mark `idx` visited; returns true if it was not already visited.
     #[inline]
-    fn visit(&mut self, idx: usize) -> bool {
-        if self.marks[idx] == self.cur {
+    fn visit(&mut self, idx: u32) -> bool {
+        let m = &mut self.marks[idx as usize];
+        if *m == self.cur {
             false
         } else {
-            self.marks[idx] = self.cur;
+            *m = self.cur;
             true
         }
     }
@@ -134,19 +136,6 @@ impl HnswConfig {
     }
 }
 
-struct Node {
-    id: String,
-    vector: VectorData,
-    /// `metric.norm_factor(&vector)`, so a comparison is one dot product.
-    norm: f32,
-    metadata: Metadata,
-    /// neighbors[layer] = list of neighbor indices
-    neighbors: Vec<Vec<usize>>,
-    /// Soft-deleted by `delete`: stays in the graph for routing until an insert
-    /// reuses the slot, never returned.
-    deleted: bool,
-}
-
 /// Ask the CPU to start loading every cache line of `v` (64 B = 16 floats). A hint only:
 /// no effect on results, and a no-op on targets without a prefetch instruction.
 #[inline(always)]
@@ -170,24 +159,65 @@ fn prefetch(v: &[f32]) {
 
 const LEVEL_SEED: u64 = 0x7678_6462; // "vxdb"
 
+/// Vectors live in blocks of `VEC_BLOCK`, so growing the index copies at most
+/// one block, never every stored vector (Windows realloc copies; glibc and
+/// macOS remap). Tests use small blocks to cross block edges cheaply.
+const VEC_BLOCK_BITS: u32 = if cfg!(test) { 6 } else { 14 };
+const VEC_BLOCK: usize = 1 << VEC_BLOCK_BITS;
+
 pub struct HnswIndex {
     dimension: usize,
     metric: Metric,
     config: HnswConfig,
-    nodes: Vec<Node>,
-    id_to_idx: HashMap<String, usize>,
-    entry_point: Option<usize>,
+    // One entry per node, indexed by node number. Flat arrays instead of a
+    // struct per node, so a graph saves and loads as a few large copies.
+    /// Node `i`'s vector is in block `i / VEC_BLOCK` at row `i % VEC_BLOCK`.
+    vectors: Vec<Vec<f32>>,
+    /// `metric.norm_factor` of each vector, so a comparison is one dot product.
+    norms: Vec<f32>,
+    ids: Vec<String>,
+    metadata: Vec<Metadata>,
+    /// Top layer of each node.
+    levels: Vec<u8>,
+    /// Soft-deleted by `delete`: stays in the graph for routing until an insert
+    /// reuses the slot, never returned.
+    deleted: Vec<bool>,
+    /// `vectors.vex` slot each node's vector came from; `u32::MAX` in memory.
+    /// A deleted node keeps its last one.
+    slots: Vec<u32>,
+    /// Layer-0 links, `1 + m_max0` per node: the count, then the neighbors.
+    links0: Vec<u32>,
+    /// Layer 1+ links in blocks of `1 + m`, shaped like `links0`.
+    upper: Vec<u32>,
+    /// Block in `upper` holding each node's layer 1 (its higher layers
+    /// follow); `u32::MAX` when the node has no layer above 0.
+    upper_at: Vec<u32>,
+    id_to_idx: HashMap<String, u32>,
+    entry_point: Option<u32>,
     max_layer: usize,
     /// Nodes marked deleted. While 0, search never reads the flag.
     deleted_count: usize,
     /// Deleted nodes for inserts to reuse, last deleted first.
-    free: Vec<usize>,
+    free: Vec<u32>,
     /// Reused across inserts on the (single-threaded) build path.
     scratch_visited: VisitedList,
     /// Seeded so the same inserts in the same order build the same graph in
     /// every process. The graph is rebuilt on open, and an unseeded RNG gave
     /// each process different neighbors for the same query.
     level_rng: StdRng,
+    /// Draws taken from `level_rng`, so a loaded index can continue its sequence.
+    levels_drawn: u64,
+    /// Nodes an upsert moved to a new vector since the graph was built fresh.
+    /// Their stale in-links wear the graph down.
+    moved_since_build: u64,
+}
+
+fn share(part: usize, n: usize) -> f64 {
+    if n == 0 {
+        0.0
+    } else {
+        part as f64 / n as f64
+    }
 }
 
 impl HnswIndex {
@@ -196,7 +226,16 @@ impl HnswIndex {
             dimension,
             metric,
             config,
-            nodes: Vec::new(),
+            vectors: Vec::new(),
+            norms: Vec::new(),
+            ids: Vec::new(),
+            metadata: Vec::new(),
+            levels: Vec::new(),
+            deleted: Vec::new(),
+            slots: Vec::new(),
+            links0: Vec::new(),
+            upper: Vec::new(),
+            upper_at: Vec::new(),
             id_to_idx: HashMap::new(),
             entry_point: None,
             max_layer: 0,
@@ -204,19 +243,275 @@ impl HnswIndex {
             free: Vec::new(),
             scratch_visited: VisitedList::default(),
             level_rng: StdRng::seed_from_u64(LEVEL_SEED),
+            levels_drawn: 0,
+            moved_since_build: 0,
         }
     }
 
+    /// An index loaded from `snap`, reading each node's vector through
+    /// `vector_at(slot)`. `None` if anything is out of range or doesn't match
+    /// these parameters. Metadata starts empty; the caller attaches it. Takes
+    /// `snap` by value to free the file's bytes before reading the vectors.
+    pub fn from_snapshot(
+        dimension: usize,
+        metric: Metric,
+        config: HnswConfig,
+        snap: Snapshot,
+        vector_at: impl Fn(u32) -> Option<Vec<f32>>,
+    ) -> Option<HnswIndex> {
+        let h = &snap.header;
+        let (m, m0) = (config.m, config.m_max0);
+        if dimension == 0
+            || h.dimension as usize != dimension
+            || (h.m as usize, h.m_max0 as usize, h.ef_construction as usize)
+                != (m, m0, config.ef_construction)
+            || h.node_count >= u32::MAX as u64
+            || h.levels_drawn > h.node_count
+        {
+            return None;
+        }
+        let n = h.node_count as usize;
+        let sec = |k: SectionKind| snap.section(k as u32);
+        let slots = u32s(sec(SectionKind::Slots)?)?;
+        let levels = sec(SectionKind::Levels)?.to_vec();
+        let deleted: Vec<bool> = sec(SectionKind::Deleted)?
+            .iter()
+            .map(|&b| (b <= 1).then_some(b == 1))
+            .collect::<Option<_>>()?;
+        let free = u32s(sec(SectionKind::Free)?)?;
+        let graph = u32s(sec(SectionKind::Graph)?)?;
+        let links0 = u32s(sec(SectionKind::Links0)?)?;
+        let mut upper = u32s(sec(SectionKind::LinksUp)?)?;
+        let w = 1 + m;
+        if slots.len() != n
+            || levels.len() != n
+            || deleted.len() != n
+            || graph.len() != 2
+            || links0.len() != n * (1 + m0)
+            || upper.len() < n
+            || !(upper.len() - n).is_multiple_of(w)
+        {
+            return None;
+        }
+        let upper_at: Vec<u32> = upper.drain(..n).collect();
+        let blocks = upper.len() / w;
+
+        let max_layer = graph[1] as usize;
+        let entry_point = match graph[0] {
+            u32::MAX if n == 0 => None,
+            ep if (ep as usize) < n && levels[ep as usize] as usize == max_layer => Some(ep),
+            _ => return None,
+        };
+        let block_ok = |b: &[u32], cap: usize| {
+            b[0] as usize <= cap && b[1..=b[0] as usize].iter().all(|&x| (x as usize) < n)
+        };
+        if !links0.chunks_exact(1 + m0).all(|b| block_ok(b, m0))
+            || !upper.chunks_exact(w).all(|b| block_ok(b, m))
+        {
+            return None;
+        }
+        for (&level, &at) in levels.iter().zip(&upper_at) {
+            let level = level as usize;
+            let ok = match at {
+                u32::MAX => level == 0,
+                at => level > 0 && at as usize + level <= blocks,
+            };
+            if !ok || level > max_layer {
+                return None;
+            }
+        }
+
+        // Each deleted node sits on the free list exactly once.
+        let mut listed = vec![false; n];
+        for &f in &free {
+            let f = f as usize;
+            if f >= n || !deleted[f] || std::mem::replace(&mut listed[f], true) {
+                return None;
+            }
+        }
+        let deleted_count = deleted.iter().filter(|&&d| d).count();
+        if free.len() != deleted_count {
+            return None;
+        }
+
+        let raw = sec(SectionKind::Ids)?;
+        if raw.len() < (n + 1) * 8 {
+            return None;
+        }
+        let (offsets, text) = raw.split_at((n + 1) * 8);
+        let offsets: Vec<u64> = offsets
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        let mut ids = Vec::with_capacity(n);
+        let mut id_to_idx = HashMap::with_capacity(n - deleted_count);
+        for (i, r) in offsets.windows(2).enumerate() {
+            let (a, b) = (usize::try_from(r[0]).ok()?, usize::try_from(r[1]).ok()?);
+            let id = std::str::from_utf8(text.get(a..b)?).ok()?.to_owned();
+            if !deleted[i] && id_to_idx.insert(id.clone(), i as u32).is_some() {
+                return None;
+            }
+            ids.push(id);
+        }
+
+        let saved_norms = match sec(SectionKind::Norms) {
+            Some(b) => Some(f32s(b).filter(|v| v.len() == n)?),
+            None => None,
+        };
+        let (levels_drawn, moved_since_build) = (h.levels_drawn, h.moved_since_build);
+        // Free the file's bytes before the vectors, the largest allocation.
+        drop(snap);
+        let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(n.div_ceil(VEC_BLOCK));
+        for (i, &slot) in slots.iter().enumerate() {
+            let v = vector_at(slot)?;
+            if v.len() != dimension {
+                return None;
+            }
+            if i % VEC_BLOCK == 0 {
+                vectors.push(Vec::with_capacity(VEC_BLOCK.min(n - i) * dimension));
+            }
+            vectors.last_mut()?.extend_from_slice(&v);
+        }
+        let norms = saved_norms.unwrap_or_else(|| {
+            vectors
+                .iter()
+                .flat_map(|b| b.chunks_exact(dimension))
+                .map(|v| metric.norm_factor(v))
+                .collect()
+        });
+
+        // Continue the level sequence where the saved index left it, so a
+        // loaded index draws the levels the original would have.
+        let mut level_rng = StdRng::seed_from_u64(LEVEL_SEED);
+        for _ in 0..levels_drawn {
+            let _: f64 = level_rng.gen();
+        }
+
+        Some(HnswIndex {
+            dimension,
+            metric,
+            config,
+            vectors,
+            norms,
+            ids,
+            metadata: vec![Metadata::new(); n],
+            levels,
+            deleted,
+            slots,
+            links0,
+            upper,
+            upper_at,
+            id_to_idx,
+            entry_point,
+            max_layer,
+            deleted_count,
+            free,
+            scratch_visited: VisitedList::default(),
+            level_rng,
+            levels_drawn,
+            moved_since_build,
+        })
+    }
+
+    /// Node and `vectors.vex` slot of a live id.
+    pub fn node_of(&self, id: &str) -> Option<(u32, u32)> {
+        self.id_to_idx.get(id).map(|&i| (i, self.slots[i as usize]))
+    }
+
+    pub fn set_metadata(&mut self, idx: u32, metadata: Metadata) {
+        self.metadata[idx as usize] = metadata;
+    }
+
+    /// Live ids in node order.
+    pub fn live_ids(&self) -> impl Iterator<Item = &str> {
+        self.ids
+            .iter()
+            .zip(&self.deleted)
+            .filter(|(_, &d)| !d)
+            .map(|(id, _)| id.as_str())
+    }
+
+    pub fn deleted_share(&self) -> f64 {
+        share(self.deleted_count, self.ids.len())
+    }
+
+    pub fn moved_share(&self) -> f64 {
+        share(self.moved_since_build as usize, self.ids.len())
+    }
+
     fn random_level(&mut self) -> usize {
+        self.levels_drawn += 1;
         let r: f64 = self.level_rng.gen();
-        (-r.ln() * self.config.ml).floor() as usize
+        ((-r.ln() * self.config.ml).floor() as usize).min(u8::MAX as usize)
+    }
+
+    #[inline]
+    fn vector(&self, idx: u32) -> &[f32] {
+        let i = idx as usize;
+        &self.vectors[i >> VEC_BLOCK_BITS][(i & (VEC_BLOCK - 1)) * self.dimension..]
+            [..self.dimension]
+    }
+
+    fn vector_mut(&mut self, idx: u32) -> &mut [f32] {
+        let (i, d) = (idx as usize, self.dimension);
+        &mut self.vectors[i >> VEC_BLOCK_BITS][(i & (VEC_BLOCK - 1)) * d..][..d]
+    }
+
+    fn push_vector(&mut self, v: &[f32]) {
+        match self.vectors.last_mut() {
+            Some(b) if b.len() < VEC_BLOCK * self.dimension => b.extend_from_slice(v),
+            _ => self.vectors.push(v.to_vec()),
+        }
+    }
+
+    /// Start and width of node `idx`'s link block at `layer`.
+    #[inline]
+    fn block_at(&self, idx: u32, layer: usize) -> (usize, usize) {
+        if layer == 0 {
+            let w = 1 + self.config.m_max0;
+            (idx as usize * w, w)
+        } else {
+            let w = 1 + self.config.m;
+            ((self.upper_at[idx as usize] as usize + layer - 1) * w, w)
+        }
+    }
+
+    /// Neighbors of node `idx` at `layer`, which must be at most its level.
+    #[inline]
+    fn links(&self, idx: u32, layer: usize) -> &[u32] {
+        let (s, _) = self.block_at(idx, layer);
+        let arr = if layer == 0 {
+            &self.links0
+        } else {
+            &self.upper
+        };
+        &arr[s + 1..=s + arr[s] as usize]
+    }
+
+    fn set_links(&mut self, idx: u32, layer: usize, ids: &[u32]) {
+        let (s, w) = self.block_at(idx, layer);
+        assert!(
+            ids.len() < w,
+            "{} links for a block of {}",
+            ids.len(),
+            w - 1
+        );
+        let arr = if layer == 0 {
+            &mut self.links0
+        } else {
+            &mut self.upper
+        };
+        arr[s] = ids.len() as u32;
+        arr[s + 1..s + 1 + ids.len()].copy_from_slice(ids);
     }
 
     /// Distance from `query` (with its `norm_factor` `qn`) to node `idx`.
     #[inline]
-    fn dist(&self, query: &[f32], qn: f32, idx: usize) -> f32 {
-        let n = &self.nodes[idx];
-        self.metric.distance_cached(query, qn, &n.vector, n.norm)
+    fn dist(&self, query: &[f32], qn: f32, idx: u32) -> f32 {
+        self.metric
+            .distance_cached(query, qn, self.vector(idx), self.norms[idx as usize])
     }
 
     /// The `ef` nearest nodes the search met, deleted ones included: they
@@ -227,19 +522,19 @@ impl HnswIndex {
         &self,
         query: &[f32],
         qn: f32,
-        entry_points: Vec<usize>,
+        entry_points: Vec<u32>,
         ef: usize,
         layer: usize,
         visited: &mut VisitedList,
         mut live: Option<&mut Vec<Candidate>>,
     ) -> Vec<Candidate> {
-        visited.start(self.nodes.len());
-        let mut fresh: Vec<usize> = Vec::new();
+        visited.start(self.ids.len());
+        let mut fresh: Vec<u32> = Vec::new();
         let mut candidates: BinaryHeap<Candidate> = BinaryHeap::new();
         let mut results: BinaryHeap<FarthestCandidate> = BinaryHeap::new();
         let mut keep_live = |c: Candidate| {
             if let Some(live) = live.as_deref_mut() {
-                if !self.nodes[c.idx].deleted {
+                if !self.deleted[c.idx as usize] {
                     live.push(c);
                 }
             }
@@ -248,7 +543,10 @@ impl HnswIndex {
         for &ep in &entry_points {
             visited.visit(ep);
             let d = self.dist(query, qn, ep);
-            let c = Candidate { idx: ep, distance: d };
+            let c = Candidate {
+                idx: ep,
+                distance: d,
+            };
             candidates.push(c);
             results.push(FarthestCandidate(c));
             keep_live(c);
@@ -261,15 +559,14 @@ impl HnswIndex {
                 break;
             }
 
-            let neighbors = &self.nodes[closest.idx].neighbors;
-            if layer < neighbors.len() {
+            if layer <= self.levels[closest.idx as usize] as usize {
                 // Mark the unvisited neighbors and start loading their vectors
                 // before scoring any, so the cache misses overlap instead of
                 // queueing one after another.
                 fresh.clear();
-                for &nb in &neighbors[layer] {
+                for &nb in self.links(closest.idx, layer) {
                     if visited.visit(nb) {
-                        prefetch(&self.nodes[nb].vector);
+                        prefetch(self.vector(nb));
                         fresh.push(nb);
                     }
                 }
@@ -305,7 +602,7 @@ impl HnswIndex {
     // recall@100 at 100k from 0.914 to 0.942, but on hub and dot-product data it
     // left nodes unreachable, and refilling the pruned slots cost 18% of build
     // speed at 10k. Revisit with an ef_search sweep at equal recall.
-    fn select_neighbors(&self, sorted: &[Candidate], m: usize) -> Vec<usize> {
+    fn select_neighbors(&self, sorted: &[Candidate], m: usize) -> Vec<u32> {
         sorted.iter().take(m).map(|c| c.idx).collect()
     }
 
@@ -313,7 +610,13 @@ impl HnswIndex {
     /// the usual descent from the entry point. `moving` is a node about to take
     /// this vector: it still sits at its old position, so it can route the
     /// search but never becomes its own neighbor.
-    fn find_links(&mut self, vector: &[f32], norm: f32, level: usize, moving: Option<usize>) -> Vec<Vec<usize>> {
+    fn find_links(
+        &mut self,
+        vector: &[f32],
+        norm: f32,
+        level: usize,
+        moving: Option<u32>,
+    ) -> Vec<Vec<u32>> {
         let Some(mut ep) = self.entry_point else {
             return Vec::new();
         };
@@ -325,7 +628,10 @@ impl HnswIndex {
         // Greedy descent from the top layer down to level + 1.
         let mut layer = self.max_layer;
         while layer > level {
-            if let Some(nearest) = self.search_layer(vector, norm, vec![ep], 1, layer, &mut visited, None).first() {
+            if let Some(nearest) = self
+                .search_layer(vector, norm, vec![ep], 1, layer, &mut visited, None)
+                .first()
+            {
                 ep = nearest.idx;
             }
             layer -= 1;
@@ -337,8 +643,15 @@ impl HnswIndex {
             // Deleted nodes count here, as in hnswlib: linking through them
             // keeps a new node reachable even when its whole neighborhood was
             // deleted.
-            let mut candidates =
-                self.search_layer(vector, norm, vec![ep], self.config.ef_construction, layer, &mut visited, None);
+            let mut candidates = self.search_layer(
+                vector,
+                norm,
+                vec![ep],
+                self.config.ef_construction,
+                layer,
+                &mut visited,
+                None,
+            );
             candidates.retain(|c| Some(c.idx) != moving);
             links[layer] = self.select_neighbors(&candidates, self.config.m);
             if let Some(nearest) = candidates.first() {
@@ -350,7 +663,7 @@ impl HnswIndex {
         links
     }
 
-    fn connect_neighbors(&mut self, node_idx: usize, neighbors: &[usize], layer: usize) {
+    fn connect_neighbors(&mut self, node_idx: u32, neighbors: &[u32], layer: usize) {
         let m_max = if layer == 0 {
             self.config.m_max0
         } else {
@@ -358,41 +671,56 @@ impl HnswIndex {
         };
 
         // Set forward links
-        if layer < self.nodes[node_idx].neighbors.len() {
-            self.nodes[node_idx].neighbors[layer] = neighbors.to_vec();
+        if layer <= self.levels[node_idx as usize] as usize {
+            self.set_links(node_idx, layer, neighbors);
         }
 
         // Set reverse links and prune if needed
         for &neighbor_idx in neighbors {
-            if layer < self.nodes[neighbor_idx].neighbors.len() {
-                let has_link = self.nodes[neighbor_idx].neighbors[layer].contains(&node_idx);
-                if !has_link {
-                    self.nodes[neighbor_idx].neighbors[layer].push(node_idx);
-
-                    if self.nodes[neighbor_idx].neighbors[layer].len() > m_max {
-                        // Prune back to m_max with the same heuristic
-                        let base = &self.nodes[neighbor_idx];
-                        let mut scored: Vec<Candidate> = base.neighbors[layer]
-                            .iter()
-                            .map(|&idx| Candidate {
-                                idx,
-                                distance: self.dist(&base.vector, base.norm, idx),
-                            })
-                            .collect();
-                        scored.sort_by(|a, b| {
-                            a.distance.partial_cmp(&b.distance).unwrap_or(Ordering::Equal)
-                        });
-                        let kept = self.select_neighbors(&scored, m_max);
-                        self.nodes[neighbor_idx].neighbors[layer] = kept;
-                    }
-                }
+            if layer > self.levels[neighbor_idx as usize] as usize {
+                continue;
+            }
+            let list = self.links(neighbor_idx, layer);
+            if list.contains(&node_idx) {
+                continue;
+            }
+            if list.len() < m_max {
+                let (s, _) = self.block_at(neighbor_idx, layer);
+                let arr = if layer == 0 {
+                    &mut self.links0
+                } else {
+                    &mut self.upper
+                };
+                arr[s] += 1;
+                let c = arr[s] as usize;
+                arr[s + c] = node_idx;
+            } else {
+                // Prune back to m_max with the same heuristic
+                let (base, base_norm) =
+                    (self.vector(neighbor_idx), self.norms[neighbor_idx as usize]);
+                let mut scored: Vec<Candidate> = list
+                    .iter()
+                    .chain([&node_idx])
+                    .map(|&idx| Candidate {
+                        idx,
+                        distance: self.dist(base, base_norm, idx),
+                    })
+                    .collect();
+                scored.sort_by(|a, b| {
+                    a.distance
+                        .partial_cmp(&b.distance)
+                        .unwrap_or(Ordering::Equal)
+                });
+                let kept = self.select_neighbors(&scored, m_max);
+                self.set_links(neighbor_idx, layer, &kept);
             }
         }
     }
 }
 
-impl VectorIndex for HnswIndex {
-    fn insert(&mut self, id: String, vector: VectorData, metadata: Metadata) -> VexResult<()> {
+impl HnswIndex {
+    /// `insert`, returning the node that now holds `id`.
+    fn insert_at(&mut self, id: String, vector: VectorData, metadata: Metadata) -> VexResult<u32> {
         if vector.len() != self.dimension {
             return Err(VexError::DimensionMismatch {
                 expected: self.dimension,
@@ -406,9 +734,9 @@ impl VectorIndex for HnswIndex {
         // Upsert: an unchanged vector keeps its node and links.
         let existing = self.id_to_idx.get(&id).copied();
         if let Some(idx) = existing {
-            if self.nodes[idx].vector == vector {
-                self.nodes[idx].metadata = metadata;
-                return Ok(());
+            if self.vector(idx) == vector.as_slice() {
+                self.metadata[idx as usize] = metadata;
+                return Ok(idx);
             }
         }
         let norm = self.metric.norm_factor(&vector);
@@ -421,35 +749,52 @@ impl VectorIndex for HnswIndex {
         // as closer nodes arrive. hnswlib also repairs them (updatePoint), add
         // that if recall after heavy churn falls.
         if let Some(idx) = existing.or_else(|| self.free.pop()) {
-            let level = self.nodes[idx].neighbors.len() - 1;
+            let i = idx as usize;
+            let level = self.levels[i] as usize;
             let links = self.find_links(&vector, norm, level, Some(idx));
-            let node = &mut self.nodes[idx];
-            node.vector = vector;
-            node.norm = norm;
-            node.metadata = metadata;
-            if node.deleted {
-                node.deleted = false;
-                node.id = id.clone();
+            if existing.is_some() {
+                self.moved_since_build += 1;
+            }
+            self.vector_mut(idx).copy_from_slice(&vector);
+            self.norms[i] = norm;
+            self.metadata[i] = metadata;
+            if self.deleted[i] {
+                self.deleted[i] = false;
+                self.ids[i] = id.clone();
                 self.deleted_count -= 1;
                 self.id_to_idx.insert(id, idx);
             }
             for (layer, list) in links.iter().enumerate() {
                 self.connect_neighbors(idx, list, layer);
             }
-            return Ok(());
+            return Ok(idx);
         }
 
+        // u32::MAX marks "no block" in upper_at.
+        let idx = u32::try_from(self.ids.len())
+            .ok()
+            .filter(|&i| i < u32::MAX)
+            .ok_or_else(|| {
+                VexError::Internal("an HNSW index holds at most 4,294,967,294 vectors".into())
+            })?;
         let level = self.random_level();
         let links = self.find_links(&vector, norm, level, None);
-        let idx = self.nodes.len();
-        self.nodes.push(Node {
-            id: id.clone(),
-            vector,
-            norm,
-            metadata,
-            neighbors: vec![Vec::new(); level + 1],
-            deleted: false,
-        });
+        self.push_vector(&vector);
+        self.norms.push(norm);
+        self.ids.push(id.clone());
+        self.metadata.push(metadata);
+        self.levels.push(level as u8);
+        self.deleted.push(false);
+        self.slots.push(u32::MAX);
+        self.links0
+            .resize(self.links0.len() + 1 + self.config.m_max0, 0);
+        if level == 0 {
+            self.upper_at.push(u32::MAX);
+        } else {
+            let w = 1 + self.config.m;
+            self.upper_at.push((self.upper.len() / w) as u32);
+            self.upper.resize(self.upper.len() + level * w, 0);
+        }
         self.id_to_idx.insert(id, idx);
         for (layer, list) in links.iter().enumerate() {
             self.connect_neighbors(idx, list, layer);
@@ -458,6 +803,24 @@ impl VectorIndex for HnswIndex {
             self.max_layer = level;
             self.entry_point = Some(idx);
         }
+        Ok(idx)
+    }
+}
+
+impl VectorIndex for HnswIndex {
+    fn insert(&mut self, id: String, vector: VectorData, metadata: Metadata) -> VexResult<()> {
+        self.insert_at(id, vector, metadata).map(|_| ())
+    }
+
+    fn insert_slot(
+        &mut self,
+        id: String,
+        vector: VectorData,
+        metadata: Metadata,
+        slot: u32,
+    ) -> VexResult<()> {
+        let idx = self.insert_at(id, vector, metadata)?;
+        self.slots[idx as usize] = slot;
         Ok(())
     }
 
@@ -488,7 +851,8 @@ impl VectorIndex for HnswIndex {
         // Greedy descent from top layer to layer 1
         let mut current_layer = self.max_layer;
         while current_layer > 0 {
-            let results = self.search_layer(query, qn, vec![ep], 1, current_layer, &mut visited, None);
+            let results =
+                self.search_layer(query, qn, vec![ep], 1, current_layer, &mut visited, None);
             if let Some(nearest) = results.first() {
                 ep = nearest.idx;
             }
@@ -499,7 +863,15 @@ impl VectorIndex for HnswIndex {
         let ef = ef_search.unwrap_or(self.config.ef_search).max(top_k);
         let tracking = self.deleted_count > 0;
         let mut seen = Vec::new();
-        let mut hits = self.search_layer(query, qn, vec![ep], ef, 0, &mut visited, tracking.then_some(&mut seen));
+        let mut hits = self.search_layer(
+            query,
+            qn,
+            vec![ep],
+            ef,
+            0,
+            &mut visited,
+            tracking.then_some(&mut seen),
+        );
         if tracking {
             // The walk and the hits match 0.6.4's. Only when deleted nodes hold
             // so many slots that fewer than top_k live ones remain (past ~90%
@@ -507,7 +879,7 @@ impl VectorIndex for HnswIndex {
             // ponytail: heavy deletes still cut recall, as in 0.6.4. Walking on
             // until ef live nodes turn up (hnswlib) cost 3-28x per query there;
             // compaction would fix both.
-            hits.retain(|c| !self.nodes[c.idx].deleted);
+            hits.retain(|c| !self.deleted[c.idx as usize]);
             if hits.len() < top_k {
                 seen.sort_by(|a, b| a.distance.total_cmp(&b.distance));
                 hits = seen;
@@ -518,9 +890,9 @@ impl VectorIndex for HnswIndex {
             .into_iter()
             .take(top_k)
             .map(|c| SearchResult {
-                id: self.nodes[c.idx].id.clone(),
+                id: self.ids[c.idx as usize].clone(),
                 score: c.distance,
-                metadata: self.nodes[c.idx].metadata.clone(),
+                metadata: self.metadata[c.idx as usize].clone(),
                 document: None,
             })
             .collect();
@@ -533,7 +905,7 @@ impl VectorIndex for HnswIndex {
         // an insert reuses its slot.
         match self.id_to_idx.remove(id) {
             Some(idx) => {
-                self.nodes[idx].deleted = true;
+                self.deleted[idx as usize] = true;
                 self.deleted_count += 1;
                 self.free.push(idx);
                 Ok(true)
@@ -551,7 +923,46 @@ impl VectorIndex for HnswIndex {
     }
 
     fn metadata(&self, id: &str) -> Option<&Metadata> {
-        self.id_to_idx.get(id).map(|&i| &self.nodes[i].metadata)
+        self.id_to_idx.get(id).map(|&i| &self.metadata[i as usize])
+    }
+
+    fn snapshot_sections(&self) -> Option<(SnapshotMeta, Sections)> {
+        let n = self.ids.len();
+        let mut offsets = Vec::with_capacity((n + 1) * 8);
+        let mut text = Vec::new();
+        offsets.extend_from_slice(&0u64.to_le_bytes());
+        for id in &self.ids {
+            text.extend_from_slice(id.as_bytes());
+            offsets.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        }
+        offsets.extend_from_slice(&text);
+        let mut links_up = le_bytes_u32(&self.upper_at);
+        links_up.extend_from_slice(&le_bytes_u32(&self.upper));
+        let meta = SnapshotMeta {
+            node_count: n as u64,
+            levels_drawn: self.levels_drawn,
+            moved_since_build: self.moved_since_build,
+        };
+        Some((
+            meta,
+            vec![
+                (SectionKind::Slots as u32, le_bytes_u32(&self.slots)),
+                (SectionKind::Ids as u32, offsets),
+                (SectionKind::Levels as u32, self.levels.clone()),
+                (
+                    SectionKind::Deleted as u32,
+                    self.deleted.iter().map(|&d| d as u8).collect(),
+                ),
+                (SectionKind::Free as u32, le_bytes_u32(&self.free)),
+                (
+                    SectionKind::Graph as u32,
+                    le_bytes_u32(&[self.entry_point.unwrap_or(u32::MAX), self.max_layer as u32]),
+                ),
+                (SectionKind::Links0 as u32, le_bytes_u32(&self.links0)),
+                (SectionKind::LinksUp as u32, links_up),
+                (SectionKind::Norms as u32, le_bytes_f32(&self.norms)),
+            ],
+        ))
     }
 }
 
@@ -559,22 +970,22 @@ impl VectorIndex for HnswIndex {
 mod tests {
     use super::*;
     use crate::index::flat::FlatIndex;
+    use crate::storage::snapshot;
     use std::collections::{HashMap, HashSet};
 
     fn make_hnsw(dim: usize) -> HnswIndex {
-        HnswIndex::new(
-            dim,
-            Metric::Cosine,
-            HnswConfig::new(16, 200, 50),
-        )
+        HnswIndex::new(dim, Metric::Cosine, HnswConfig::new(16, 200, 50))
     }
 
     #[test]
     fn test_insert_and_search_basic() {
         let mut idx = make_hnsw(3);
-        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new()).unwrap();
-        idx.insert("b".into(), vec![0.0, 1.0, 0.0], HashMap::new()).unwrap();
-        idx.insert("c".into(), vec![1.0, 0.1, 0.0], HashMap::new()).unwrap();
+        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new())
+            .unwrap();
+        idx.insert("b".into(), vec![0.0, 1.0, 0.0], HashMap::new())
+            .unwrap();
+        idx.insert("c".into(), vec![1.0, 0.1, 0.0], HashMap::new())
+            .unwrap();
 
         let results = idx.search(&[1.0, 0.0, 0.0], 2).unwrap();
         assert_eq!(results.len(), 2);
@@ -616,8 +1027,10 @@ mod tests {
     #[test]
     fn test_delete() {
         let mut idx = make_hnsw(3);
-        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new()).unwrap();
-        idx.insert("b".into(), vec![0.0, 1.0, 0.0], HashMap::new()).unwrap();
+        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new())
+            .unwrap();
+        idx.insert("b".into(), vec![0.0, 1.0, 0.0], HashMap::new())
+            .unwrap();
 
         assert!(idx.delete("a").unwrap());
         assert_eq!(idx.len(), 1);
@@ -632,20 +1045,29 @@ mod tests {
         // The graph is rebuilt on every open, so two builds from the same
         // inserts must agree on levels and on every search result.
         let mut rng = StdRng::seed_from_u64(9);
-        let data: Vec<Vec<f32>> = (0..2000).map(|_| (0..32).map(|_| rng.gen::<f32>()).collect()).collect();
+        let data: Vec<Vec<f32>> = (0..2000)
+            .map(|_| (0..32).map(|_| rng.gen::<f32>()).collect())
+            .collect();
         let build = || {
             let mut h = HnswIndex::new(32, Metric::Euclidean, HnswConfig::default());
             for (i, v) in data.iter().enumerate() {
-                h.insert(format!("v{i}"), v.clone(), HashMap::new()).unwrap();
+                h.insert(format!("v{i}"), v.clone(), HashMap::new())
+                    .unwrap();
             }
             h
         };
         let (a, b) = (build(), build());
-        let levels = |h: &HnswIndex| h.nodes.iter().map(|n| n.neighbors.len()).collect::<Vec<_>>();
+        let levels = |h: &HnswIndex| h.levels.clone();
         assert_eq!(levels(&a), levels(&b));
         for _ in 0..50 {
             let q: Vec<f32> = (0..32).map(|_| rng.gen::<f32>()).collect();
-            let hits = |h: &HnswIndex| h.search(&q, 10).unwrap().into_iter().map(|r| (r.id, r.score)).collect::<Vec<_>>();
+            let hits = |h: &HnswIndex| {
+                h.search(&q, 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| (r.id, r.score))
+                    .collect::<Vec<_>>()
+            };
             assert_eq!(hits(&a), hits(&b));
         }
     }
@@ -658,11 +1080,7 @@ mod tests {
         let top_k = 10;
 
         let mut rng = rand::thread_rng();
-        let mut hnsw = HnswIndex::new(
-            dim,
-            Metric::Euclidean,
-            HnswConfig::new(16, 200, 100),
-        );
+        let mut hnsw = HnswIndex::new(dim, Metric::Euclidean, HnswConfig::new(16, 200, 100));
         let mut flat = FlatIndex::new(dim, Metric::Euclidean);
 
         // Insert same vectors into both
@@ -716,11 +1134,7 @@ mod tests {
         let top_k = 10;
 
         let mut rng = StdRng::seed_from_u64(0xC0FFEE);
-        let mut hnsw = HnswIndex::new(
-            dim,
-            Metric::Euclidean,
-            HnswConfig::new(16, 200, 50),
-        );
+        let mut hnsw = HnswIndex::new(dim, Metric::Euclidean, HnswConfig::new(16, 200, 50));
         let mut flat = FlatIndex::new(dim, Metric::Euclidean);
 
         let mut queries: Vec<Vec<f32>> = Vec::new();
@@ -737,10 +1151,18 @@ mod tests {
         let recall_at = |hnsw: &HnswIndex| -> f64 {
             let mut total = 0.0f64;
             for q in &queries {
-                let h: HashSet<String> =
-                    hnsw.search(q, top_k).unwrap().into_iter().map(|r| r.id).collect();
-                let f: HashSet<String> =
-                    flat.search(q, top_k).unwrap().into_iter().map(|r| r.id).collect();
+                let h: HashSet<String> = hnsw
+                    .search(q, top_k)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                let f: HashSet<String> = flat
+                    .search(q, top_k)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
                 total += h.intersection(&f).count() as f64 / top_k as f64;
             }
             total / n_queries as f64
@@ -752,7 +1174,11 @@ mod tests {
         let recall_new = recall_at(&hnsw);
         eprintln!(
             "recall@{} dim={}: ef=50 -> {:.3}, ef={} -> {:.3}",
-            top_k, dim, recall_old, HnswConfig::default().ef_search, recall_new
+            top_k,
+            dim,
+            recall_old,
+            HnswConfig::default().ef_search,
+            recall_new
         );
 
         // The new default must be a clear improvement and a high-quality result.
@@ -799,10 +1225,18 @@ mod tests {
         let recall = |ef: Option<usize>| -> f64 {
             let mut total = 0.0f64;
             for q in &queries {
-                let h: HashSet<String> =
-                    hnsw.search_ef(q, top_k, ef).unwrap().into_iter().map(|r| r.id).collect();
-                let f: HashSet<String> =
-                    flat.search(q, top_k).unwrap().into_iter().map(|r| r.id).collect();
+                let h: HashSet<String> = hnsw
+                    .search_ef(q, top_k, ef)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                let f: HashSet<String> = flat
+                    .search(q, top_k)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
                 total += h.intersection(&f).count() as f64 / top_k as f64;
             }
             total / n_queries as f64
@@ -828,13 +1262,21 @@ mod tests {
         // Norms are cached per node: scaled copies of one direction still
         // score ~0 under cosine, and a zero vector still scores 1.0.
         let mut idx = make_hnsw(4);
-        idx.insert("a".into(), vec![1.0, 2.0, 3.0, 4.0], HashMap::new()).unwrap();
-        idx.insert("b".into(), vec![10.0, 20.0, 30.0, 40.0], HashMap::new()).unwrap();
-        idx.insert("c".into(), vec![-1.0, 0.5, 0.0, 2.0], HashMap::new()).unwrap();
-        idx.insert("z".into(), vec![0.0; 4], HashMap::new()).unwrap();
+        idx.insert("a".into(), vec![1.0, 2.0, 3.0, 4.0], HashMap::new())
+            .unwrap();
+        idx.insert("b".into(), vec![10.0, 20.0, 30.0, 40.0], HashMap::new())
+            .unwrap();
+        idx.insert("c".into(), vec![-1.0, 0.5, 0.0, 2.0], HashMap::new())
+            .unwrap();
+        idx.insert("z".into(), vec![0.0; 4], HashMap::new())
+            .unwrap();
         let q = [0.5, 1.0, 1.5, 2.0];
-        let hits: HashMap<String, f32> =
-            idx.search(&q, 4).unwrap().into_iter().map(|r| (r.id, r.score)).collect();
+        let hits: HashMap<String, f32> = idx
+            .search(&q, 4)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.score))
+            .collect();
         assert!(hits["a"].abs() < 1e-5 && hits["b"].abs() < 1e-5, "{hits:?}");
         assert_eq!(hits["z"], 1.0);
         let want = Metric::Cosine.distance(&q, &[-1.0, 0.5, 0.0, 2.0]);
@@ -853,12 +1295,21 @@ mod tests {
             let v: Vec<f32> = (0..8).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
             h.insert(format!("v{i}"), v, HashMap::new()).unwrap();
         }
-        for (i, n) in h.nodes.iter().enumerate() {
-            for (layer, list) in n.neighbors.iter().enumerate() {
-                assert!(list.len() <= if layer == 0 { m0 } else { m }, "node {i} layer {layer}: {}", list.len());
+        for i in 0..h.ids.len() as u32 {
+            for layer in 0..=h.levels[i as usize] as usize {
+                let list = h.links(i, layer);
+                assert!(
+                    list.len() <= if layer == 0 { m0 } else { m },
+                    "node {i} layer {layer}: {}",
+                    list.len()
+                );
                 assert!(!list.contains(&i), "node {i} links to itself");
-                let uniq: HashSet<&usize> = list.iter().collect();
-                assert_eq!(uniq.len(), list.len(), "node {i} layer {layer} has duplicate links");
+                let uniq: HashSet<&u32> = list.iter().collect();
+                assert_eq!(
+                    uniq.len(),
+                    list.len(),
+                    "node {i} layer {layer} has duplicate links"
+                );
             }
         }
     }
@@ -866,7 +1317,8 @@ mod tests {
     #[test]
     fn test_single_element() {
         let mut idx = make_hnsw(2);
-        idx.insert("only".into(), vec![1.0, 0.0], HashMap::new()).unwrap();
+        idx.insert("only".into(), vec![1.0, 0.0], HashMap::new())
+            .unwrap();
 
         let results = idx.search(&[1.0, 0.0], 5).unwrap();
         assert_eq!(results.len(), 1);
@@ -876,8 +1328,10 @@ mod tests {
     #[test]
     fn test_upsert() {
         let mut idx = make_hnsw(3);
-        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new()).unwrap();
-        idx.insert("a".into(), vec![0.0, 1.0, 0.0], HashMap::new()).unwrap();
+        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new())
+            .unwrap();
+        idx.insert("a".into(), vec![0.0, 1.0, 0.0], HashMap::new())
+            .unwrap();
 
         // After upsert, there should only be one logical entry
         assert_eq!(idx.len(), 1);
@@ -889,17 +1343,38 @@ mod tests {
         // the upsert re-registers that id, so "a" came back twice, once scored
         // on its old vector.
         let mut idx = make_hnsw(3);
-        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new()).unwrap();
-        idx.insert("b".into(), vec![0.0, 0.0, 1.0], HashMap::new()).unwrap();
-        idx.insert("a".into(), vec![0.0, 1.0, 0.0], HashMap::new()).unwrap();
+        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new())
+            .unwrap();
+        idx.insert("b".into(), vec![0.0, 0.0, 1.0], HashMap::new())
+            .unwrap();
+        idx.insert("a".into(), vec![0.0, 1.0, 0.0], HashMap::new())
+            .unwrap();
         let hits = idx.search(&[1.0, 0.0, 0.0], 10).unwrap();
-        let a: Vec<f32> = hits.iter().filter(|r| r.id == "a").map(|r| r.score).collect();
-        assert_eq!(a.len(), 1, "{:?}", hits.iter().map(|r| (&r.id, r.score)).collect::<Vec<_>>());
-        assert!((a[0] - 1.0).abs() < 1e-6, "scored on the stale vector: {}", a[0]);
+        let a: Vec<f32> = hits
+            .iter()
+            .filter(|r| r.id == "a")
+            .map(|r| r.score)
+            .collect();
+        assert_eq!(
+            a.len(),
+            1,
+            "{:?}",
+            hits.iter().map(|r| (&r.id, r.score)).collect::<Vec<_>>()
+        );
+        assert!(
+            (a[0] - 1.0).abs() < 1e-6,
+            "scored on the stale vector: {}",
+            a[0]
+        );
 
         idx.delete("a").unwrap();
-        assert!(idx.search(&[1.0, 0.0, 0.0], 10).unwrap().iter().all(|r| r.id != "a"));
-        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new()).unwrap();
+        assert!(idx
+            .search(&[1.0, 0.0, 0.0], 10)
+            .unwrap()
+            .iter()
+            .all(|r| r.id != "a"));
+        idx.insert("a".into(), vec![1.0, 0.0, 0.0], HashMap::new())
+            .unwrap();
         let hits = idx.search(&[1.0, 0.0, 0.0], 10).unwrap();
         assert_eq!(hits.iter().filter(|r| r.id == "a").count(), 1);
         assert_eq!(hits[0].id, "a");
@@ -912,7 +1387,11 @@ mod tests {
         // churn never grows the graph, and search still finds what flat finds.
         let dim = 16;
         let mut rng = StdRng::seed_from_u64(21);
-        let vec_of = |rng: &mut StdRng| (0..dim).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<f32>>();
+        let vec_of = |rng: &mut StdRng| {
+            (0..dim)
+                .map(|_| rng.gen_range(-1.0f32..1.0))
+                .collect::<Vec<f32>>()
+        };
         let mut h = HnswIndex::new(dim, Metric::Euclidean, HnswConfig::default());
         let mut f = FlatIndex::new(dim, Metric::Euclidean);
         let mut live: Vec<String> = (0..1000).map(|i| format!("v{i}")).collect();
@@ -927,7 +1406,8 @@ mod tests {
             for id in &live {
                 put(&mut h, &mut f, id, vec_of(&mut rng));
             }
-            let (gone, kept): (Vec<_>, Vec<_>) = live.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+            let (gone, kept): (Vec<_>, Vec<_>) =
+                live.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
             live = kept.into_iter().map(|(_, id)| id).collect();
             for (i, id) in gone {
                 assert!(h.delete(&id).unwrap() && f.delete(&id).unwrap());
@@ -936,20 +1416,387 @@ mod tests {
                 live.push(fresh);
             }
         }
-        assert_eq!((h.nodes.len(), h.deleted_count, h.len()), (1000, 0, 1000));
+        assert_eq!((h.ids.len(), h.deleted_count, h.len()), (1000, 0, 1000));
 
         let mut hit = 0;
         for _ in 0..50 {
             let q = vec_of(&mut rng);
-            let truth: HashSet<String> = f.search(&q, 10).unwrap().into_iter().map(|r| r.id).collect();
-            hit += h.search(&q, 10).unwrap().iter().filter(|r| truth.contains(&r.id)).count();
+            let truth: HashSet<String> = f
+                .search(&q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            hit += h
+                .search(&q, 10)
+                .unwrap()
+                .iter()
+                .filter(|r| truth.contains(&r.id))
+                .count();
         }
-        assert!(hit as f64 / 500.0 >= 0.95, "recall@10 after churn: {}", hit as f64 / 500.0);
+        assert!(
+            hit as f64 / 500.0 >= 0.95,
+            "recall@10 after churn: {}",
+            hit as f64 / 500.0
+        );
 
         for id in &live {
             h.delete(id).unwrap();
         }
         assert!(h.search(&vec_of(&mut rng), 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_graph_invariants_hold_after_churn() {
+        // The flat link arrays must stay well formed through deletes, moves
+        // and slot reuse: a bad count or index here corrupts a saved graph.
+        let dim = 32;
+        let mut rng = StdRng::seed_from_u64(9);
+        let vec_of = |rng: &mut StdRng| (0..dim).map(|_| rng.gen::<f32>()).collect::<Vec<f32>>();
+        let mut h = HnswIndex::new(dim, Metric::Euclidean, HnswConfig::default());
+        let mut f = FlatIndex::new(dim, Metric::Euclidean);
+        let put = |h: &mut HnswIndex, f: &mut FlatIndex, id: String, v: Vec<f32>| {
+            h.insert(id.clone(), v.clone(), HashMap::new()).unwrap();
+            f.insert(id, v, HashMap::new()).unwrap();
+        };
+        for i in 0..2000 {
+            put(&mut h, &mut f, format!("v{i}"), vec_of(&mut rng));
+        }
+        for i in (0..2000).step_by(4) {
+            assert!(h.delete(&format!("v{i}")).unwrap() && f.delete(&format!("v{i}")).unwrap());
+        }
+        for i in (1..2000).step_by(4).take(300) {
+            put(&mut h, &mut f, format!("v{i}"), vec_of(&mut rng));
+        }
+        for i in 0..200 {
+            put(&mut h, &mut f, format!("n{i}"), vec_of(&mut rng));
+        }
+
+        let (m, m0) = (h.config.m, h.config.m_max0);
+        let n = h.ids.len();
+        assert_eq!(n, 2000);
+        assert_eq!(
+            (
+                h.vectors.iter().map(Vec::len).sum::<usize>(),
+                h.norms.len(),
+                h.levels.len()
+            ),
+            (n * dim, n, n)
+        );
+        assert_eq!(h.vectors.len(), n.div_ceil(VEC_BLOCK));
+        assert_eq!(
+            (h.links0.len(), h.upper_at.len(), h.deleted.len()),
+            (n * (1 + m0), n, n)
+        );
+        for i in 0..n {
+            let level = h.levels[i] as usize;
+            assert_eq!(
+                h.upper_at[i] == u32::MAX,
+                level == 0,
+                "node {i} level {level}"
+            );
+            for layer in 0..=level {
+                let (stride, block) = if layer == 0 {
+                    (1 + m0, &h.links0[i * (1 + m0)..(i + 1) * (1 + m0)])
+                } else {
+                    let s = (h.upper_at[i] as usize + layer - 1) * (1 + m);
+                    (1 + m, &h.upper[s..s + 1 + m])
+                };
+                let count = block[0] as usize;
+                assert!(count < stride, "node {i} layer {layer}: count {count}");
+                for &nb in &block[1..1 + count] {
+                    assert!((nb as usize) < n, "node {i} layer {layer} links to {nb}");
+                    assert_ne!(nb as usize, i, "node {i} layer {layer} links to itself");
+                }
+            }
+        }
+
+        let mut hit = 0;
+        for _ in 0..100 {
+            let q = vec_of(&mut rng);
+            let truth: HashSet<String> = f
+                .search(&q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            hit += h
+                .search(&q, 10)
+                .unwrap()
+                .iter()
+                .filter(|r| truth.contains(&r.id))
+                .count();
+        }
+        assert!(
+            hit as f64 / 1000.0 >= 0.95,
+            "recall@10 after churn: {}",
+            hit as f64 / 1000.0
+        );
+    }
+
+    #[test]
+    fn test_insert_slot_tracks_the_latest_slot() {
+        // slots[node] is the vectors.vex slot its current vector came from.
+        let mut h = make_hnsw(2);
+        let slot_of = |h: &HnswIndex, id: &str| h.slots[h.id_to_idx[id] as usize];
+        h.insert_slot("a".into(), vec![1.0, 0.0], HashMap::new(), 0)
+            .unwrap();
+        h.insert_slot("b".into(), vec![0.0, 1.0], HashMap::new(), 1)
+            .unwrap();
+        h.insert_slot("a".into(), vec![1.0, 0.0], HashMap::new(), 2)
+            .unwrap();
+        assert_eq!(slot_of(&h, "a"), 2, "unchanged vector, new row");
+        h.insert_slot("a".into(), vec![1.0, 1.0], HashMap::new(), 3)
+            .unwrap();
+        assert_eq!(slot_of(&h, "a"), 3, "moved node");
+        let b = h.id_to_idx["b"] as usize;
+        h.delete("b").unwrap();
+        assert_eq!(h.slots[b], 1, "a deleted node keeps its last slot");
+        h.insert_slot("c".into(), vec![0.5, 0.5], HashMap::new(), 4)
+            .unwrap();
+        assert_eq!(
+            (h.id_to_idx["c"] as usize, slot_of(&h, "c")),
+            (b, 4),
+            "c reuses b's node"
+        );
+        h.insert("d".into(), vec![0.2, 0.9], HashMap::new())
+            .unwrap();
+        assert_eq!(slot_of(&h, "d"), u32::MAX, "in-memory insert has no slot");
+    }
+
+    /// Save `h` through a real `index.vxs` and load it back over `store`
+    /// (a vectors.vex stand-in); `patch` edits the sections first.
+    fn reload(
+        h: &HnswIndex,
+        store: &[Vec<f32>],
+        patch: impl Fn(&mut [(u32, Vec<u8>)]),
+    ) -> Option<HnswIndex> {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (meta, mut sections) = h.snapshot_sections().unwrap();
+        patch(&mut sections);
+        let header = snapshot::Header {
+            dimension: h.dimension as u32,
+            node_count: meta.node_count,
+            m: h.config.m as u32,
+            m_max0: h.config.m_max0 as u32,
+            ef_construction: h.config.ef_construction as u32,
+            levels_drawn: meta.levels_drawn,
+            moved_since_build: meta.moved_since_build,
+            ..Default::default()
+        };
+        let refs: Vec<(u32, &[u8])> = sections.iter().map(|(k, b)| (*k, &b[..])).collect();
+        snapshot::write(tmp.path(), &header, &refs).unwrap();
+        let snap = snapshot::Snapshot::read(tmp.path()).unwrap();
+        HnswIndex::from_snapshot(h.dimension, h.metric, HnswConfig::default(), snap, |s| {
+            store.get(s as usize).cloned()
+        })
+    }
+
+    fn meta_for(id: &str) -> Metadata {
+        HashMap::from([("id".to_string(), serde_json::json!(id))])
+    }
+
+    /// Insert into each of `hs` at one new `store` slot.
+    fn put_all(hs: &mut [&mut HnswIndex], store: &mut Vec<Vec<f32>>, id: &str, v: Vec<f32>) {
+        store.push(v.clone());
+        for h in hs.iter_mut() {
+            h.insert_slot(id.into(), v.clone(), meta_for(id), store.len() as u32 - 1)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_vector_growth_never_moves_stored_blocks() {
+        let dim = 4;
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut vec_of = || {
+            (0..dim)
+                .map(|_| rng.gen_range(-1.0f32..1.0))
+                .collect::<Vec<f32>>()
+        };
+        let mut store = Vec::new();
+        let mut h = HnswIndex::new(dim, Metric::Euclidean, HnswConfig::default());
+        for i in 0..VEC_BLOCK {
+            put_all(&mut [&mut h], &mut store, &format!("v{i}"), vec_of());
+        }
+        let first = h.vectors[0].as_ptr();
+        for i in VEC_BLOCK..2 * VEC_BLOCK + 7 {
+            put_all(&mut [&mut h], &mut store, &format!("v{i}"), vec_of());
+        }
+        assert_eq!(h.vectors.len(), 3);
+        assert_eq!(h.vectors[0].as_ptr(), first);
+        let mut loaded = reload(&h, &store, |_| {}).unwrap();
+        assert!(loaded.vectors.iter().all(|b| b.len() == b.capacity()));
+        let firsts: Vec<_> = loaded.vectors.iter().map(|b| b.as_ptr()).collect();
+        put_all(&mut [&mut loaded], &mut store, "new", vec_of());
+        assert_eq!(
+            &loaded
+                .vectors
+                .iter()
+                .map(|b| b.as_ptr())
+                .collect::<Vec<_>>()[..2],
+            &firsts[..2]
+        );
+        for (i, v) in store.iter().enumerate() {
+            assert_eq!(loaded.vector(i as u32), &v[..]);
+        }
+    }
+
+    #[test]
+    fn test_snapshot_round_trip_identical() {
+        for metric in [Metric::Euclidean, Metric::Cosine, Metric::DotProduct] {
+            let dim = 16;
+            let mut rng = StdRng::seed_from_u64(5);
+            let vec_of = |rng: &mut StdRng| {
+                (0..dim)
+                    .map(|_| rng.gen_range(-1.0f32..1.0))
+                    .collect::<Vec<f32>>()
+            };
+            let mut store = Vec::new();
+            let mut h = HnswIndex::new(dim, metric, HnswConfig::default());
+            for i in 0..3000 {
+                put_all(
+                    &mut [&mut h],
+                    &mut store,
+                    &format!("v{i}"),
+                    vec_of(&mut rng),
+                );
+            }
+            for i in 0..500 {
+                assert!(h.delete(&format!("v{}", i * 6)).unwrap());
+            }
+            for i in 0..300 {
+                put_all(
+                    &mut [&mut h],
+                    &mut store,
+                    &format!("v{}", i * 6 + 1),
+                    vec_of(&mut rng),
+                );
+            }
+            for i in 0..100 {
+                put_all(
+                    &mut [&mut h],
+                    &mut store,
+                    &format!("r{i}"),
+                    vec_of(&mut rng),
+                );
+            }
+            assert_eq!(
+                (h.moved_since_build, h.deleted_count, h.levels_drawn),
+                (300, 400, 3000)
+            );
+
+            let mut l = reload(&h, &store, |_| {}).unwrap();
+            for id in l.live_ids().map(String::from).collect::<Vec<_>>() {
+                let (idx, slot) = l.node_of(&id).unwrap();
+                assert_eq!(Some((idx, slot)), h.node_of(&id));
+                l.set_metadata(idx, meta_for(&id));
+            }
+            assert_eq!(
+                (l.levels_drawn, l.moved_since_build),
+                (h.levels_drawn, h.moved_since_build)
+            );
+            let same = |a: &HnswIndex, b: &HnswIndex, rng: &mut StdRng| {
+                for _ in 0..200 {
+                    let q = vec_of(rng);
+                    let hits = |x: &HnswIndex| {
+                        x.search(&q, 10)
+                            .unwrap()
+                            .into_iter()
+                            .map(|r| (r.id, r.score.to_bits(), r.metadata))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(hits(a), hits(b), "{metric:?}");
+                }
+            };
+            same(&h, &l, &mut rng);
+
+            // 400 free nodes, so the last 50 of these are new nodes that draw levels.
+            for i in 0..450 {
+                put_all(
+                    &mut [&mut h, &mut l],
+                    &mut store,
+                    &format!("x{i}"),
+                    vec_of(&mut rng),
+                );
+            }
+            assert_eq!((h.levels_drawn, l.levels_drawn), (3050, 3050));
+            assert_eq!(
+                h.levels, l.levels,
+                "{metric:?}: the loaded index drew different levels"
+            );
+            same(&h, &l, &mut rng);
+        }
+    }
+
+    #[test]
+    fn test_snapshot_rejects_out_of_range() {
+        let mut rng = StdRng::seed_from_u64(6);
+        let mut store = Vec::new();
+        let mut h = HnswIndex::new(8, Metric::Cosine, HnswConfig::default());
+        for i in 0..300 {
+            put_all(
+                &mut [&mut h],
+                &mut store,
+                &format!("v{i}"),
+                (0..8).map(|_| rng.gen::<f32>()).collect(),
+            );
+        }
+        let set = |kind: SectionKind, at: usize, v: u32| {
+            move |s: &mut [(u32, Vec<u8>)]| {
+                let b = &mut s.iter_mut().find(|(k, _)| *k == kind as u32).unwrap().1;
+                b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        assert!(reload(&h, &store, |_| {}).is_some());
+        assert!(
+            reload(&h, &store, set(SectionKind::Links0, 4, 300)).is_none(),
+            "neighbor at node_count"
+        );
+        assert!(
+            reload(&h, &store, set(SectionKind::Links0, 0, 33)).is_none(),
+            "count above the stride"
+        );
+        assert!(
+            reload(&h, &store, set(SectionKind::Graph, 0, 300)).is_none(),
+            "entry point at node_count"
+        );
+        assert!(
+            reload(&h, &store, set(SectionKind::Slots, 0, 300)).is_none(),
+            "slot past vectors.vex"
+        );
+        h.delete("v5").unwrap();
+        assert!(reload(&h, &store, |_| {}).is_some());
+        assert!(
+            reload(&h, &store, set(SectionKind::Free, 0, 0)).is_none(),
+            "free list names a live node"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_ids_round_trip() {
+        let ids = [String::new(), "é漢字🙂".to_string(), "k".repeat(10_240)];
+        let mut store = Vec::new();
+        let mut h = make_hnsw(2);
+        for (i, id) in ids.iter().enumerate() {
+            put_all(&mut [&mut h], &mut store, id, vec![1.0, i as f32]);
+        }
+        let l = reload(&h, &store, |_| {}).unwrap();
+        for id in &ids {
+            assert_eq!(
+                l.node_of(id),
+                h.node_of(id),
+                "{:?}",
+                &id[..id.len().min(12)]
+            );
+        }
+        let got: HashSet<String> = l
+            .search(&[1.0, 1.0], 3)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(got, ids.iter().cloned().collect());
     }
 
     #[test]

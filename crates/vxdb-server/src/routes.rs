@@ -34,8 +34,12 @@ pub struct CreateCollectionRequest {
     index: String,
 }
 
-fn default_metric() -> String { "cosine".into() }
-fn default_index() -> String { "flat".into() }
+fn default_metric() -> String {
+    "cosine".into()
+}
+fn default_index() -> String {
+    "flat".into()
+}
 
 fn parse_metric(s: &str) -> Result<DistanceMetricKind, String> {
     match s.to_lowercase().as_str() {
@@ -82,7 +86,8 @@ pub async fn create_collection(
 }
 
 pub async fn list_collections(State(db): State<AppState>) -> impl IntoResponse {
-    let names = db.list_collections();
+    // The server never closes its database, so this can't fail.
+    let names = db.list_collections().unwrap_or_default();
     Json(serde_json::json!({"collections": names}))
 }
 
@@ -113,7 +118,9 @@ pub async fn upsert(
     Path(name): Path<String>,
     Json(req): Json<UpsertRequest>,
 ) -> impl IntoResponse {
-    let metadata = req.metadata.unwrap_or_else(|| vec![HashMap::new(); req.ids.len()]);
+    let metadata = req
+        .metadata
+        .unwrap_or_else(|| vec![HashMap::new(); req.ids.len()]);
     let count = req.ids.len();
 
     let result = if let Some(docs) = req.documents {
@@ -121,17 +128,11 @@ pub async fn upsert(
             c.upsert_batch_with_docs(req.ids, req.vectors, metadata, docs)
         })
     } else {
-        db.with_collection_mut(&name, |c| {
-            c.upsert_batch(req.ids, req.vectors, metadata)
-        })
+        db.with_collection_mut(&name, |c| c.upsert_batch(req.ids, req.vectors, metadata))
     };
 
     match result {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"upserted": count})),
-        )
-            .into_response(),
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"upserted": count}))).into_response(),
         Err(e) => err_response(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
@@ -145,7 +146,9 @@ pub struct QueryRequest {
     filter: Option<serde_json::Value>,
 }
 
-fn default_top_k() -> usize { 10 }
+fn default_top_k() -> usize {
+    10
+}
 
 #[derive(Serialize)]
 struct QueryResultItem {
@@ -197,14 +200,18 @@ pub struct HybridQueryRequest {
     alpha: f32,
 }
 
-fn default_alpha() -> f32 { 0.5 }
+fn default_alpha() -> f32 {
+    0.5
+}
 
 pub async fn hybrid_query(
     State(db): State<AppState>,
     Path(name): Path<String>,
     Json(req): Json<HybridQueryRequest>,
 ) -> impl IntoResponse {
-    match db.with_collection(&name, |c| c.hybrid_query(&req.vector, &req.query, req.top_k, req.alpha)) {
+    match db.with_collection(&name, |c| {
+        c.hybrid_query(&req.vector, &req.query, req.top_k, req.alpha)
+    }) {
         Ok(r) => {
             let items: Vec<QueryResultItem> = r
                 .into_iter()
@@ -270,10 +277,7 @@ pub async fn delete_vectors(
     Json(serde_json::json!({"deleted": deleted})).into_response()
 }
 
-pub async fn count(
-    State(db): State<AppState>,
-    Path(name): Path<String>,
-) -> impl IntoResponse {
+pub async fn count(State(db): State<AppState>, Path(name): Path<String>) -> impl IntoResponse {
     match db.with_collection(&name, |c| Ok(c.count())) {
         Ok(n) => Json(serde_json::json!({"count": n})).into_response(),
         Err(e) => err_response(StatusCode::NOT_FOUND, e.to_string()).into_response(),

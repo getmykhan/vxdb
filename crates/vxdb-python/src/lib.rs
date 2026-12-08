@@ -4,7 +4,7 @@ use std::path::Path;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyTuple};
 use pyo3::IntoPyObjectExt;
 
 use vxdb_core::collection::Database as CoreDatabase;
@@ -23,7 +23,8 @@ fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     } else if let Ok(s) = obj.extract::<String>() {
         Ok(serde_json::Value::String(s))
     } else if let Ok(list) = obj.cast::<PyList>() {
-        let arr: PyResult<Vec<serde_json::Value>> = list.iter().map(|item| py_to_json(&item)).collect();
+        let arr: PyResult<Vec<serde_json::Value>> =
+            list.iter().map(|item| py_to_json(&item)).collect();
         Ok(serde_json::Value::Array(arr?))
     } else if let Ok(dict) = obj.cast::<PyDict>() {
         let mut map = serde_json::Map::new();
@@ -33,7 +34,9 @@ fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
         }
         Ok(serde_json::Value::Object(map))
     } else {
-        Err(PyValueError::new_err("unsupported type for JSON conversion"))
+        Err(PyValueError::new_err(
+            "unsupported type for JSON conversion",
+        ))
     }
 }
 
@@ -92,7 +95,10 @@ fn vex_err(e: vxdb_core::VexError) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
-fn results_to_py(py: Python<'_>, results: Vec<vxdb_core::types::SearchResult>) -> PyResult<Vec<Py<PyAny>>> {
+fn results_to_py(
+    py: Python<'_>,
+    results: Vec<vxdb_core::types::SearchResult>,
+) -> PyResult<Vec<Py<PyAny>>> {
     results
         .into_iter()
         .map(|r| {
@@ -168,7 +174,9 @@ impl Collection {
 
         if let Some(docs) = documents {
             self.db
-                .with_collection_mut(&self.name, |c| c.upsert_batch_with_docs(ids, vectors, metas, docs))
+                .with_collection_mut(&self.name, |c| {
+                    c.upsert_batch_with_docs(ids, vectors, metas, docs)
+                })
                 .map_err(vex_err)?;
         } else {
             self.db
@@ -225,8 +233,9 @@ impl Collection {
         let query = query.to_string();
         let results = py
             .detach(|| {
-                self.db
-                    .with_collection(&self.name, |c| c.hybrid_query(&vector, &query, top_k, alpha))
+                self.db.with_collection(&self.name, |c| {
+                    c.hybrid_query(&vector, &query, top_k, alpha)
+                })
             })
             .map_err(vex_err)?;
 
@@ -324,8 +333,24 @@ impl Database {
         })
     }
 
-    fn list_collections(&self) -> Vec<String> {
-        self.inner.list_collections()
+    fn list_collections(&self) -> PyResult<Vec<String>> {
+        self.inner.list_collections().map_err(vex_err)
+    }
+
+    /// Save each HNSW collection's graph if the next open would otherwise
+    /// repair much, then refuse further calls. Idempotent.
+    fn close(&self) {
+        self.inner.close()
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, PyTuple>) -> bool {
+        self.inner.close();
+        false
     }
 
     fn delete_collection(&self, name: &str) -> PyResult<()> {
@@ -333,8 +358,10 @@ impl Database {
     }
 
     fn __repr__(&self) -> String {
-        let count = self.inner.list_collections().len();
-        format!("Database(collections={})", count)
+        match self.inner.list_collections() {
+            Ok(names) => format!("Database(collections={})", names.len()),
+            Err(_) => "Database(closed)".to_string(),
+        }
     }
 }
 
