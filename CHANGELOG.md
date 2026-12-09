@@ -5,6 +5,42 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Database (HNSW cosine search and insert on ARM, every persistent HNSW open)
+
+### Changed
+
+- **HNSW with cosine walks the graph on a 1-byte copy of each vector, then
+  scores the finalists on the full floats.** On ARM chips with dot-product
+  instructions (Apple M-series, Graviton 2 and later), search and insert run 2
+  to 3 times faster at the same recall, and every score you get back is the
+  exact float score. Measured in Docker on an M4 Mac mini with arXiv title
+  embeddings (768-d), m=16, ef_construction=200, top 100, median of 3 runs:
+
+  | 100k vectors | 0.6.7 | now |
+  |---|---|---|
+  | QPS at recall@100 0.955 ↑ | 1,152 | 2,687 |
+  | QPS, `ef_search=150` ↑ | 1,859 | 4,337 |
+  | QPS on disk, 4 threads ↑ | 6,047 | 13,569 |
+  | top-10 search on disk ↓ | 528 µs | 208 µs |
+  | insert vec/s, one thread ↑ | 1,825 | 6,056 |
+  | one-row insert on disk ↓ | 1,124 µs | 601 µs |
+  | memory ↓ | 632 MB | 714 MB |
+
+  At 10k vectors, QPS at recall@100 0.985 goes from 2,622 to 5,415 and insert
+  from 5,307 to 10,912 vec/s. Recall@100 stays within 0.002 of 0.6.7, also
+  after churn, after deleting half the rows, and after reopening.
+- Every persistent HNSW open reads each vector once, on up to 4 threads past
+  16,384 rows, and reads the SQLite rows with less copying. On ARM it builds
+  the cosine copy in the same pass. Open plus the first search at 100k on the
+  M4 takes 40.2 ms instead of 53.5 ms (51.7 ms on one core). At 1k rows it
+  costs 0.03 ms more.
+
+The copies live only in memory, so files on disk don't change. They cost one
+byte per dimension per vector, 13% more memory at 100k. Flat search, and HNSW
+search and insert on x86 or with l2 or dot, run as in 0.6.7.
+
 ## [0.6.7] - 2026-12-08
 
 Affects: Database (persistent search)

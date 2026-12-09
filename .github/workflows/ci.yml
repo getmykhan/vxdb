@@ -11,8 +11,12 @@ env:
 
 jobs:
   rust:
-    name: Rust tests & clippy
-    runs-on: ubuntu-latest
+    name: Rust tests & clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        # ARM runs the 1-byte HNSW walk (NEON + sdot); x86 runs the float path.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

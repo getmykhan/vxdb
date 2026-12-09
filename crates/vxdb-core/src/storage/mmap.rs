@@ -164,6 +164,13 @@ impl MmapVectorStorage {
     /// Read one vector from a mapping. Bounds come from the mapped header, not
     /// the count cached at open, so rows another process appended later load too.
     pub fn read(&self, mmap: &Mmap, index: usize) -> VexResult<Vec<f32>> {
+        let mut v = Vec::with_capacity(self.dimension);
+        self.read_into(mmap, index, &mut v)?;
+        Ok(v)
+    }
+
+    /// `read`, appending the floats to `out`.
+    pub fn read_into(&self, mmap: &Mmap, index: usize, out: &mut Vec<f32>) -> VexResult<()> {
         let count = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
         let offset = self.vector_offset(index);
         let byte_len = self.vector_byte_size();
@@ -174,12 +181,9 @@ impl MmapVectorStorage {
             )));
         }
 
-        Ok(mmap[offset..offset + byte_len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect())
+        let floats = mmap[offset..offset + byte_len].as_chunks::<4>().0;
+        out.extend(floats.iter().map(|c| f32::from_le_bytes(*c)));
+        Ok(())
     }
 
     pub fn get(&self, index: usize) -> VexResult<Vec<f32>> {

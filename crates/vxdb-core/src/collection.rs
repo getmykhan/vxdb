@@ -248,22 +248,29 @@ impl Collection {
         let mut repairs = Vec::new();
         let mut text_index = Bm25Index::new();
         let mut rows = 0usize;
-        storage.for_each_row(|(id, slot, meta_json, document)| {
+        let mut next = 0;
+        storage.for_each_row(|id, slot, meta_json, document| {
             rows += 1;
-            let metadata: Metadata = serde_json::from_str(&meta_json)?;
-            if let Some(doc) = &document {
-                text_index.insert(&id, doc);
+            let metadata: Metadata = match meta_json {
+                "{}" => Metadata::new(),
+                json => serde_json::from_str(json)?,
+            };
+            if let Some(doc) = document {
+                text_index.insert(id, doc);
             }
-            match index.node_of(&id) {
+            // Rows come back in write order, which is node order until a
+            // delete or a replace: try the next node before hashing the id.
+            match index.node_if(next, id).or_else(|| index.node_of(id)) {
                 Some((idx, s)) => {
+                    next = idx + 1;
                     seen[idx as usize] = true;
                     if s == slot {
                         index.set_metadata(idx, metadata);
                     } else {
-                        repairs.push((slot, id, metadata));
+                        repairs.push((slot, id.to_string(), metadata));
                     }
                 }
-                None => repairs.push((slot, id, metadata)),
+                None => repairs.push((slot, id.to_string(), metadata)),
             }
             Ok(())
         })?;
@@ -290,7 +297,8 @@ impl Collection {
         let inserts = repairs.len();
         storage.with_vector_reader(|read| {
             for (slot, id, metadata) in repairs {
-                let vector = read(slot).ok_or_else(|| {
+                let mut vector = Vec::with_capacity(config.dimension);
+                read(slot, &mut vector).ok_or_else(|| {
                     VexError::Internal(format!("row {id}: no vector at slot {slot}"))
                 })?;
                 index.insert_slot(id, vector, metadata, slot)?;
@@ -1964,6 +1972,57 @@ mod tests {
             (hit.id.as_str(), &hit.metadata["i"]),
             ("v0", &serde_json::json!(0))
         );
+    }
+
+    #[test]
+    fn test_reopen_matches_rows_to_nodes_in_any_order() {
+        // Deletes, replaces and reused nodes take SQLite's row order away from
+        // the graph's. Each id still gets its own metadata and document.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = CollectionConfig::new("c", SNAP_DIM).with_index(IndexKind::Hnsw);
+        let mut c = Collection::create_persistent(config, &tmp.path().join("c")).unwrap();
+        let vecs = snap_vecs(5, 900);
+        let mut want = HashMap::new();
+        let mut put = |c: &mut Collection, id: String, at: usize| {
+            // Every third row has no metadata, every fourth no document.
+            let meta = match at % 3 {
+                0 => HashMap::new(),
+                _ => HashMap::from([("at".to_string(), serde_json::json!(at))]),
+            };
+            let doc = (!at.is_multiple_of(4)).then(|| format!("doc {at}"));
+            let v = vecs[at].clone();
+            match &doc {
+                Some(d) => c.upsert_with_doc(id.clone(), v, meta.clone(), d),
+                None => c.upsert(id.clone(), v, meta.clone()),
+            }
+            .unwrap();
+            want.insert(id, (at, meta, doc));
+        };
+        for i in 0..600 {
+            put(&mut c, format!("v{i}"), i);
+        }
+        for i in (0..600).step_by(29) {
+            put(&mut c, format!("v{i}"), 600 + i / 29);
+        }
+        for i in (1..600).step_by(11) {
+            c.delete(&format!("v{i}")).unwrap();
+        }
+        for i in 0..40 {
+            put(&mut c, format!("n{i}"), 800 + i);
+        }
+        want.retain(|id, _| c.contains(id));
+        assert!(c.save_snapshot());
+        let before = snap_top10(&c);
+        drop(c);
+
+        let c = Collection::open(&tmp.path().join("c")).unwrap();
+        assert!(c.loaded_from_snapshot);
+        assert_eq!(snap_top10(&c), before);
+        assert_eq!(c.count(), want.len());
+        for (id, (at, meta, doc)) in want {
+            let hit = &c.query_ef(&vecs[at], 1, Some(400)).unwrap()[0];
+            assert_eq!((&hit.id, &hit.metadata, &hit.document), (&id, &meta, &doc));
+        }
     }
 
     #[test]

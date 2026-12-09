@@ -1,6 +1,7 @@
 mod cosine;
 mod dot;
 mod euclidean;
+pub(crate) mod int8;
 mod simd;
 
 pub use cosine::CosineDistance;

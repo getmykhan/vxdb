@@ -12,6 +12,10 @@ use crate::types::{Metadata, VectorData};
 /// id, slot, metadata JSON, document.
 pub type StoredRow = (String, u32, String, Option<String>);
 
+/// Appends the vector at a slot to a buffer; `None` past the end. Open calls it
+/// from several threads.
+pub type ReadInto<'a> = dyn Fn(u32, &mut Vec<f32>) -> Option<()> + Sync + 'a;
+
 /// id, slot, vector, metadata, document.
 type StoredEntry = (String, u32, VectorData, Metadata, Option<String>);
 
@@ -149,18 +153,22 @@ impl PersistentStorage {
     /// Every row as (id, slot, metadata JSON, document), without its vector.
     pub fn rows(&self) -> VexResult<Vec<StoredRow>> {
         let mut rows = Vec::new();
-        self.for_each_row(|r| {
-            rows.push(r);
+        self.for_each_row(|id, slot, metadata, document| {
+            rows.push((id.into(), slot, metadata.into(), document.map(Into::into)));
             Ok(())
         })?;
         Ok(rows)
     }
 
     /// Pass each row (id, slot, metadata JSON, document) to `f` as the query
-    /// returns it, so one row's text is in memory at a time. The connection
-    /// stays locked: `f` must not call back into this storage.
-    pub fn for_each_row(&self, mut f: impl FnMut(StoredRow) -> VexResult<()>) -> VexResult<()> {
+    /// returns it, borrowed from SQLite, so open copies only the text it keeps.
+    /// The connection stays locked: `f` must not call back into this storage.
+    pub fn for_each_row(
+        &self,
+        mut f: impl FnMut(&str, u32, &str, Option<&str>) -> VexResult<()>,
+    ) -> VexResult<()> {
         let err = |e: rusqlite::Error| VexError::Internal(e.to_string());
+        let not_text = |e: rusqlite::types::FromSqlError| VexError::Internal(e.to_string());
         let conn = self
             .conn
             .lock()
@@ -173,13 +181,13 @@ impl PersistentStorage {
             let vector_idx: i64 = row.get(1).map_err(err)?;
             let at = usize::try_from(vector_idx)
                 .map_err(|_| VexError::Internal(format!("bad vector_idx {vector_idx}")))?;
-            let id = row.get(0).map_err(err)?;
-            f((
-                id,
+            let column = |i: usize| row.get_ref(i).map_err(err);
+            f(
+                column(0)?.as_str().map_err(not_text)?,
                 slot(at)?,
-                row.get(2).map_err(err)?,
-                row.get(3).map_err(err)?,
-            ))?;
+                column(2)?.as_str().map_err(not_text)?,
+                column(3)?.as_str_or_null().map_err(not_text)?,
+            )?;
         }
         Ok(())
     }
@@ -201,12 +209,11 @@ impl PersistentStorage {
 
     /// Run `f` with a reader from slot to vector (`None` past the end). Call
     /// it after reading rows, so the mapping covers every row read.
-    pub fn with_vector_reader<R>(
-        &self,
-        f: impl FnOnce(&dyn Fn(u32) -> Option<Vec<f32>>) -> R,
-    ) -> VexResult<R> {
-        let mmap = self.vectors.map()?;
-        Ok(f(&|slot| self.vectors.read(&mmap, slot as usize).ok()))
+    pub fn with_vector_reader<R>(&self, f: impl FnOnce(&ReadInto) -> R) -> VexResult<R> {
+        let (mmap, vectors) = (self.vectors.map()?, &self.vectors);
+        Ok(f(&|slot, out| {
+            vectors.read_into(&mmap, slot as usize, out).ok()
+        }))
     }
 
     #[cfg(test)]

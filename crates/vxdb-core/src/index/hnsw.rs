@@ -1,11 +1,14 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::distance::Metric;
+use crate::distance::{int8, Metric};
 use crate::error::{VexError, VexResult};
+use crate::storage::persistent::ReadInto;
 use crate::storage::snapshot::{f32s, le_bytes_f32, le_bytes_u32, u32s, SectionKind, Snapshot};
 use crate::types::{Metadata, SearchResult, VectorData};
 
@@ -109,6 +112,9 @@ pub struct HnswConfig {
     pub ef_construction: usize,
     pub ef_search: usize,
     pub ml: f64,
+    /// Compare 1-byte copies of the vectors while building and walking the
+    /// graph. The index keeps this only for cosine (see `keep_copies`).
+    pub copies: bool,
 }
 
 impl Default for HnswConfig {
@@ -120,11 +126,17 @@ impl Default for HnswConfig {
             ef_construction: 200,
             ef_search: 150,
             ml: 1.0 / (m as f64).ln(),
+            copies: int8::fast(),
         }
     }
 }
 
 impl HnswConfig {
+    // ponytail: l2 and dot product stay on the full vectors until measured.
+    fn keep_copies(&self, dimension: usize, metric: Metric) -> bool {
+        self.copies && metric == Metric::Cosine && dimension <= int8::MAX_DIM
+    }
+
     pub fn new(m: usize, ef_construction: usize, ef_search: usize) -> Self {
         Self {
             m,
@@ -132,15 +144,16 @@ impl HnswConfig {
             ef_construction,
             ef_search,
             ml: 1.0 / (m as f64).ln(),
+            copies: int8::fast(),
         }
     }
 }
 
-/// Ask the CPU to start loading every cache line of `v` (64 B = 16 floats). A hint only:
+/// Ask the CPU to start loading every cache line (64 B) of `v`. A hint only:
 /// no effect on results, and a no-op on targets without a prefetch instruction.
 #[inline(always)]
-fn prefetch(v: &[f32]) {
-    for line in v.chunks(16) {
+fn prefetch<T>(v: &[T]) {
+    for line in v.chunks(64 / size_of::<T>()) {
         let p = line.as_ptr();
         #[cfg(target_arch = "aarch64")]
         // SAFETY: PRFM is a hint; it never faults, even on a bad address.
@@ -165,6 +178,35 @@ const LEVEL_SEED: u64 = 0x7678_6462; // "vxdb"
 const VEC_BLOCK_BITS: u32 = if cfg!(test) { 6 } else { 14 };
 const VEC_BLOCK: usize = 1 << VEC_BLOCK_BITS;
 
+/// Node `idx`'s `d` values in `blocks`.
+#[inline]
+fn row<T>(blocks: &[Vec<T>], idx: u32, d: usize) -> &[T] {
+    let i = idx as usize;
+    &blocks[i >> VEC_BLOCK_BITS][(i & (VEC_BLOCK - 1)) * d..][..d]
+}
+
+fn row_mut<T>(blocks: &mut [Vec<T>], idx: u32, d: usize) -> &mut [T] {
+    let i = idx as usize;
+    &mut blocks[i >> VEC_BLOCK_BITS][(i & (VEC_BLOCK - 1)) * d..][..d]
+}
+
+fn push_row<T: Copy>(blocks: &mut Vec<Vec<T>>, v: &[T]) {
+    match blocks.last_mut() {
+        Some(b) if b.len() < VEC_BLOCK * v.len() => b.extend_from_slice(v),
+        _ => blocks.push(v.to_vec()),
+    }
+}
+
+/// A vector to compare with the stored ones: its floats and, when the index
+/// keeps copies, its own 1-byte copy (empty otherwise).
+#[derive(Clone, Copy)]
+struct Probe<'a> {
+    vector: &'a [f32],
+    norm: f32,
+    code: &'a [i8],
+    scale: f32,
+}
+
 pub struct HnswIndex {
     dimension: usize,
     metric: Metric,
@@ -175,6 +217,11 @@ pub struct HnswIndex {
     vectors: Vec<Vec<f32>>,
     /// `metric.norm_factor` of each vector, so a comparison is one dot product.
     norms: Vec<f32>,
+    /// 1-byte copy of each vector, in blocks like `vectors`, and its scale
+    /// (see `int8`). Both stay empty unless `config.copies`. Never saved: open
+    /// derives them from the vectors.
+    codes: Vec<Vec<i8>>,
+    scales: Vec<f32>,
     ids: Vec<String>,
     metadata: Vec<Metadata>,
     /// Top layer of each node.
@@ -212,6 +259,43 @@ pub struct HnswIndex {
     moved_since_build: u64,
 }
 
+/// What open derives for the nodes of one block.
+struct LoadedBlock {
+    vectors: Vec<f32>,
+    norms: Vec<f32>,
+    codes: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+/// Threads that read vectors on open, at most one per block.
+const LOAD_THREADS: usize = 4;
+
+/// `f(0)..f(n - 1)`, in order, on up to `LOAD_THREADS` threads.
+fn load_blocks<T: Send + Sync>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    // Counting the CPUs reads cgroup files, which shows up in a small open.
+    let threads = match n.min(LOAD_THREADS) {
+        t @ (0 | 1) => t,
+        t => std::thread::available_parallelism().map_or(1, |c| c.get().min(t)),
+    };
+    let done: Vec<OnceLock<T>> = (0..n).map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let work = || loop {
+        let i = next.fetch_add(1, Relaxed);
+        let Some(cell) = done.get(i) else { return };
+        let _ = cell.set(f(i));
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            // At the process's thread limit, load on the threads there are.
+            if std::thread::Builder::new().spawn_scoped(s, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    done.into_iter().filter_map(OnceLock::into_inner).collect()
+}
+
 fn share(part: usize, n: usize) -> f64 {
     if n == 0 {
         0.0
@@ -221,13 +305,16 @@ fn share(part: usize, n: usize) -> f64 {
 }
 
 impl HnswIndex {
-    pub fn new(dimension: usize, metric: Metric, config: HnswConfig) -> Self {
+    pub fn new(dimension: usize, metric: Metric, mut config: HnswConfig) -> Self {
+        config.copies = config.keep_copies(dimension, metric);
         Self {
             dimension,
             metric,
             config,
             vectors: Vec::new(),
             norms: Vec::new(),
+            codes: Vec::new(),
+            scales: Vec::new(),
             ids: Vec::new(),
             metadata: Vec::new(),
             levels: Vec::new(),
@@ -249,15 +336,15 @@ impl HnswIndex {
     }
 
     /// An index loaded from `snap`, reading each node's vector through
-    /// `vector_at(slot)`. `None` if anything is out of range or doesn't match
+    /// `read`. `None` if anything is out of range or doesn't match
     /// these parameters. Metadata starts empty; the caller attaches it. Takes
     /// `snap` by value to free the file's bytes before reading the vectors.
     pub fn from_snapshot(
         dimension: usize,
         metric: Metric,
-        config: HnswConfig,
+        mut config: HnswConfig,
         snap: Snapshot,
-        vector_at: impl Fn(u32) -> Option<Vec<f32>>,
+        read: &ReadInto,
     ) -> Option<HnswIndex> {
         let h = &snap.header;
         let (m, m0) = (config.m, config.m_max0);
@@ -363,24 +450,48 @@ impl HnswIndex {
         let (levels_drawn, moved_since_build) = (h.levels_drawn, h.moved_since_build);
         // Free the file's bytes before the vectors, the largest allocation.
         drop(snap);
-        let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(n.div_ceil(VEC_BLOCK));
-        for (i, &slot) in slots.iter().enumerate() {
-            let v = vector_at(slot)?;
-            if v.len() != dimension {
-                return None;
+        config.copies = config.keep_copies(dimension, metric);
+        // One pass per block: read a vector into place, then derive its norm
+        // and its copy while it is in cache.
+        let loaded = load_blocks(n.div_ceil(VEC_BLOCK), |b| {
+            let at = b * VEC_BLOCK..n.min((b + 1) * VEC_BLOCK);
+            let coded = if config.copies { at.len() } else { 0 };
+            let mut block = LoadedBlock {
+                vectors: Vec::with_capacity(at.len() * dimension),
+                norms: Vec::with_capacity(at.len()),
+                codes: vec![0; coded * dimension],
+                scales: Vec::with_capacity(coded),
+            };
+            for (i, node) in at.enumerate() {
+                let start = i * dimension;
+                read(slots[node], &mut block.vectors)?;
+                if block.vectors.len() != start + dimension {
+                    return None;
+                }
+                let v = &block.vectors[start..];
+                let norm = match &saved_norms {
+                    Some(norms) => norms[node],
+                    None => metric.norm_factor(v),
+                };
+                block.norms.push(norm);
+                if config.copies {
+                    let code = &mut block.codes[start..start + dimension];
+                    block.scales.push(int8::encode(v, norm, code));
+                }
             }
-            if i % VEC_BLOCK == 0 {
-                vectors.push(Vec::with_capacity(VEC_BLOCK.min(n - i) * dimension));
-            }
-            vectors.last_mut()?.extend_from_slice(&v);
-        }
-        let norms = saved_norms.unwrap_or_else(|| {
-            vectors
-                .iter()
-                .flat_map(|b| b.chunks_exact(dimension))
-                .map(|v| metric.norm_factor(v))
-                .collect()
+            Some(block)
         });
+        let (mut vectors, mut norms) = (Vec::with_capacity(loaded.len()), Vec::with_capacity(n));
+        let (mut codes, mut scales) = (Vec::new(), Vec::new());
+        for block in loaded {
+            let block = block?;
+            vectors.push(block.vectors);
+            norms.extend(block.norms);
+            if config.copies {
+                codes.push(block.codes);
+                scales.extend(block.scales);
+            }
+        }
 
         // Continue the level sequence where the saved index left it, so a
         // loaded index draws the levels the original would have.
@@ -395,6 +506,8 @@ impl HnswIndex {
             config,
             vectors,
             norms,
+            codes,
+            scales,
             ids,
             metadata: vec![Metadata::new(); n],
             levels,
@@ -413,6 +526,13 @@ impl HnswIndex {
             levels_drawn,
             moved_since_build,
         })
+    }
+
+    /// Node `idx` and its slot, if that node is live and holds `id`.
+    pub fn node_if(&self, idx: u32, id: &str) -> Option<(u32, u32)> {
+        let i = idx as usize;
+        let found = self.ids.get(i).is_some_and(|x| x == id) && !self.deleted[i];
+        found.then(|| (idx, self.slots[i]))
     }
 
     /// Node and `vectors.vex` slot of a live id.
@@ -449,20 +569,32 @@ impl HnswIndex {
 
     #[inline]
     fn vector(&self, idx: u32) -> &[f32] {
+        row(&self.vectors, idx, self.dimension)
+    }
+
+    /// The 1-byte copy of `v` and its scale, or nothing without copies.
+    fn encode(&self, v: &[f32], norm: f32) -> (Vec<i8>, f32) {
+        if !self.config.copies {
+            return (Vec::new(), 0.0);
+        }
+        let mut code = vec![0; v.len()];
+        let scale = int8::encode(v, norm, &mut code);
+        (code, scale)
+    }
+
+    /// Stored node `idx` as the vector to compare others with.
+    fn probe_of(&self, idx: u32) -> Probe<'_> {
         let i = idx as usize;
-        &self.vectors[i >> VEC_BLOCK_BITS][(i & (VEC_BLOCK - 1)) * self.dimension..]
-            [..self.dimension]
-    }
-
-    fn vector_mut(&mut self, idx: u32) -> &mut [f32] {
-        let (i, d) = (idx as usize, self.dimension);
-        &mut self.vectors[i >> VEC_BLOCK_BITS][(i & (VEC_BLOCK - 1)) * d..][..d]
-    }
-
-    fn push_vector(&mut self, v: &[f32]) {
-        match self.vectors.last_mut() {
-            Some(b) if b.len() < VEC_BLOCK * self.dimension => b.extend_from_slice(v),
-            _ => self.vectors.push(v.to_vec()),
+        let (code, scale) = if self.config.copies {
+            (row(&self.codes, idx, self.dimension), self.scales[i])
+        } else {
+            (&[][..], 0.0)
+        };
+        Probe {
+            vector: self.vector(idx),
+            norm: self.norms[i],
+            code,
+            scale,
         }
     }
 
@@ -507,21 +639,63 @@ impl HnswIndex {
         arr[s + 1..s + 1 + ids.len()].copy_from_slice(ids);
     }
 
-    /// Distance from `query` (with its `norm_factor` `qn`) to node `idx`.
+    /// Distance from `q` to node `idx`, on the full vectors.
     #[inline]
-    fn dist(&self, query: &[f32], qn: f32, idx: u32) -> f32 {
+    fn exact(&self, q: &Probe, idx: u32) -> f32 {
         self.metric
-            .distance_cached(query, qn, self.vector(idx), self.norms[idx as usize])
+            .distance_cached(q.vector, q.norm, self.vector(idx), self.norms[idx as usize])
+    }
+
+    /// Distance from `q` to node `idx` for building and walking the graph:
+    /// from the 1-byte copies when there are any, so not a score to return.
+    #[inline]
+    fn dist(&self, q: &Probe, idx: u32) -> f32 {
+        if self.config.copies {
+            let dot = int8::dot(q.code, row(&self.codes, idx, self.dimension));
+            1.0 - dot as f32 * q.scale * self.scales[idx as usize]
+        } else {
+            self.exact(q, idx)
+        }
+    }
+
+    /// Start loading what `dist` will read for node `idx`.
+    #[inline]
+    fn prefetch_node(&self, idx: u32) {
+        if self.config.copies {
+            prefetch(row(&self.codes, idx, self.dimension));
+        } else {
+            prefetch(self.vector(idx));
+        }
+    }
+
+    /// Replace the walk's approximate distances with exact ones and sort by
+    /// them, NaN last. No-op without copies, where the walk's are exact.
+    fn rescore(&self, q: &Probe, hits: &mut [Candidate]) {
+        if !self.config.copies {
+            return;
+        }
+        for i in 0..hits.len() {
+            if let Some(ahead) = hits.get(i + 4) {
+                prefetch(self.vector(ahead.idx));
+            }
+            hits[i].distance = self.exact(q, hits[i].idx);
+        }
+        let key = |c: &Candidate| {
+            if c.distance.is_nan() {
+                f32::INFINITY
+            } else {
+                c.distance
+            }
+        };
+        hits.sort_by(|a, b| key(a).total_cmp(&key(b)));
     }
 
     /// The `ef` nearest nodes the search met, deleted ones included: they
     /// route the walk and hold result slots, as in 0.6.4. With `live`, every
     /// live node that entered the results is also appended there.
-    #[allow(clippy::too_many_arguments)]
     fn search_layer(
         &self,
-        query: &[f32],
-        qn: f32,
+        q: &Probe,
         entry_points: Vec<u32>,
         ef: usize,
         layer: usize,
@@ -542,7 +716,7 @@ impl HnswIndex {
 
         for &ep in &entry_points {
             visited.visit(ep);
-            let d = self.dist(query, qn, ep);
+            let d = self.dist(q, ep);
             let c = Candidate {
                 idx: ep,
                 distance: d,
@@ -566,12 +740,12 @@ impl HnswIndex {
                 fresh.clear();
                 for &nb in self.links(closest.idx, layer) {
                     if visited.visit(nb) {
-                        prefetch(self.vector(nb));
+                        self.prefetch_node(nb);
                         fresh.push(nb);
                     }
                 }
                 for &neighbor_idx in &fresh {
-                    let d = self.dist(query, qn, neighbor_idx);
+                    let d = self.dist(q, neighbor_idx);
                     let farthest_dist = results.peek().map(|f| f.0.distance).unwrap_or(f32::MAX);
 
                     if results.len() < ef || d < farthest_dist {
@@ -606,17 +780,11 @@ impl HnswIndex {
         sorted.iter().take(m).map(|c| c.idx).collect()
     }
 
-    /// Neighbors for `vector` at layers `0..=min(level, max_layer)`, found by
+    /// Neighbors for `q` at layers `0..=min(level, max_layer)`, found by
     /// the usual descent from the entry point. `moving` is a node about to take
     /// this vector: it still sits at its old position, so it can route the
     /// search but never becomes its own neighbor.
-    fn find_links(
-        &mut self,
-        vector: &[f32],
-        norm: f32,
-        level: usize,
-        moving: Option<u32>,
-    ) -> Vec<Vec<u32>> {
+    fn find_links(&mut self, q: &Probe, level: usize, moving: Option<u32>) -> Vec<Vec<u32>> {
         let Some(mut ep) = self.entry_point else {
             return Vec::new();
         };
@@ -629,7 +797,7 @@ impl HnswIndex {
         let mut layer = self.max_layer;
         while layer > level {
             if let Some(nearest) = self
-                .search_layer(vector, norm, vec![ep], 1, layer, &mut visited, None)
+                .search_layer(q, vec![ep], 1, layer, &mut visited, None)
                 .first()
             {
                 ep = nearest.idx;
@@ -644,8 +812,7 @@ impl HnswIndex {
             // keeps a new node reachable even when its whole neighborhood was
             // deleted.
             let mut candidates = self.search_layer(
-                vector,
-                norm,
+                q,
                 vec![ep],
                 self.config.ef_construction,
                 layer,
@@ -696,14 +863,13 @@ impl HnswIndex {
                 arr[s + c] = node_idx;
             } else {
                 // Prune back to m_max with the same heuristic
-                let (base, base_norm) =
-                    (self.vector(neighbor_idx), self.norms[neighbor_idx as usize]);
+                let base = self.probe_of(neighbor_idx);
                 let mut scored: Vec<Candidate> = list
                     .iter()
                     .chain([&node_idx])
                     .map(|&idx| Candidate {
                         idx,
-                        distance: self.dist(base, base_norm, idx),
+                        distance: self.dist(&base, idx),
                     })
                     .collect();
                 scored.sort_by(|a, b| {
@@ -740,6 +906,13 @@ impl HnswIndex {
             }
         }
         let norm = self.metric.norm_factor(&vector);
+        let (code, scale) = self.encode(&vector, norm);
+        let probe = Probe {
+            vector: &vector,
+            norm,
+            code: &code,
+            scale,
+        };
 
         // A changed vector moves its own node, and a new id takes a deleted
         // node's slot when one is free. Adding a node per change stacked
@@ -751,12 +924,16 @@ impl HnswIndex {
         if let Some(idx) = existing.or_else(|| self.free.pop()) {
             let i = idx as usize;
             let level = self.levels[i] as usize;
-            let links = self.find_links(&vector, norm, level, Some(idx));
+            let links = self.find_links(&probe, level, Some(idx));
             if existing.is_some() {
                 self.moved_since_build += 1;
             }
-            self.vector_mut(idx).copy_from_slice(&vector);
+            row_mut(&mut self.vectors, idx, self.dimension).copy_from_slice(&vector);
             self.norms[i] = norm;
+            if self.config.copies {
+                row_mut(&mut self.codes, idx, self.dimension).copy_from_slice(&code);
+                self.scales[i] = scale;
+            }
             self.metadata[i] = metadata;
             if self.deleted[i] {
                 self.deleted[i] = false;
@@ -778,9 +955,13 @@ impl HnswIndex {
                 VexError::Internal("an HNSW index holds at most 4,294,967,294 vectors".into())
             })?;
         let level = self.random_level();
-        let links = self.find_links(&vector, norm, level, None);
-        self.push_vector(&vector);
+        let links = self.find_links(&probe, level, None);
+        push_row(&mut self.vectors, &vector);
         self.norms.push(norm);
+        if self.config.copies {
+            push_row(&mut self.codes, &code);
+            self.scales.push(scale);
+        }
         self.ids.push(id.clone());
         self.metadata.push(metadata);
         self.levels.push(level as u8);
@@ -846,13 +1027,19 @@ impl VectorIndex for HnswIndex {
         // Queries can run concurrently under a read lock, so the buffer is local
         // (one allocation per query) rather than the shared build-path scratch.
         let mut visited = VisitedList::default();
-        let qn = self.metric.norm_factor(query);
+        let norm = self.metric.norm_factor(query);
+        let (code, scale) = self.encode(query, norm);
+        let q = Probe {
+            vector: query,
+            norm,
+            code: &code,
+            scale,
+        };
 
         // Greedy descent from top layer to layer 1
         let mut current_layer = self.max_layer;
         while current_layer > 0 {
-            let results =
-                self.search_layer(query, qn, vec![ep], 1, current_layer, &mut visited, None);
+            let results = self.search_layer(&q, vec![ep], 1, current_layer, &mut visited, None);
             if let Some(nearest) = results.first() {
                 ep = nearest.idx;
             }
@@ -864,8 +1051,7 @@ impl VectorIndex for HnswIndex {
         let tracking = self.deleted_count > 0;
         let mut seen = Vec::new();
         let mut hits = self.search_layer(
-            query,
-            qn,
+            &q,
             vec![ep],
             ef,
             0,
@@ -882,9 +1068,12 @@ impl VectorIndex for HnswIndex {
             hits.retain(|c| !self.deleted[c.idx as usize]);
             if hits.len() < top_k {
                 seen.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+                // Enough for exact scores to settle the order, not all of `seen`.
+                seen.truncate(ef);
                 hits = seen;
             }
         }
+        self.rescore(&q, &mut hits);
 
         let results: Vec<SearchResult> = hits
             .into_iter()
@@ -1571,6 +1760,15 @@ mod tests {
         store: &[Vec<f32>],
         patch: impl Fn(&mut [(u32, Vec<u8>)]),
     ) -> Option<HnswIndex> {
+        reload_as(h, store, h.config.copies, patch)
+    }
+
+    fn reload_as(
+        h: &HnswIndex,
+        store: &[Vec<f32>],
+        copies: bool,
+        patch: impl Fn(&mut [(u32, Vec<u8>)]),
+    ) -> Option<HnswIndex> {
         let tmp = tempfile::TempDir::new().unwrap();
         let (meta, mut sections) = h.snapshot_sections().unwrap();
         patch(&mut sections);
@@ -1587,8 +1785,13 @@ mod tests {
         let refs: Vec<(u32, &[u8])> = sections.iter().map(|(k, b)| (*k, &b[..])).collect();
         snapshot::write(tmp.path(), &header, &refs).unwrap();
         let snap = snapshot::Snapshot::read(tmp.path()).unwrap();
-        HnswIndex::from_snapshot(h.dimension, h.metric, HnswConfig::default(), snap, |s| {
-            store.get(s as usize).cloned()
+        let config = HnswConfig {
+            copies,
+            ..Default::default()
+        };
+        HnswIndex::from_snapshot(h.dimension, h.metric, config, snap, &|s, out| {
+            out.extend_from_slice(store.get(s as usize)?);
+            Some(())
         })
     }
 
@@ -1797,6 +2000,251 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(got, ids.iter().cloned().collect());
+    }
+
+    fn with_copies(dim: usize, metric: Metric, ef_search: usize, on: bool) -> HnswIndex {
+        let mut config = HnswConfig::new(16, 200, ef_search);
+        config.copies = on;
+        HnswIndex::new(dim, metric, config)
+    }
+
+    /// Points around 20 centers, so neighbors are worth finding.
+    fn clustered(rng: &mut StdRng, dim: usize, n: usize) -> Vec<Vec<f32>> {
+        let mut point = |c: Option<&Vec<f32>>| -> Vec<f32> {
+            (0..dim)
+                .map(|i| rng.gen_range(-1.0f32..1.0) * 0.5 + c.map_or(0.0, |c| 2.0 * c[i]))
+                .collect()
+        };
+        let centers: Vec<_> = (0..20).map(|_| point(None)).collect();
+        (0..n).map(|i| point(Some(&centers[i % 20]))).collect()
+    }
+
+    /// Each node's copy is the one its current vector would get.
+    fn assert_copies_current(h: &HnswIndex) {
+        assert_eq!(h.scales.len(), h.ids.len());
+        for i in 0..h.ids.len() as u32 {
+            let (code, scale) = h.encode(h.vector(i), h.norms[i as usize]);
+            assert_eq!(row(&h.codes, i, h.dimension), &code[..], "node {i}");
+            assert_eq!(h.scales[i as usize], scale, "node {i}");
+        }
+    }
+
+    /// Hits come nearest first, scored on the full vectors.
+    fn assert_exact(h: &HnswIndex, q: &[f32], hits: &[SearchResult]) {
+        let m = h.metric;
+        for r in hits {
+            let i = h.id_to_idx[&r.id];
+            let want = m.distance_cached(q, m.norm_factor(q), h.vector(i), h.norms[i as usize]);
+            assert_eq!(r.score, want, "{}", r.id);
+        }
+        assert!(hits.is_sorted_by(|a, b| a.score <= b.score));
+    }
+
+    #[test]
+    fn test_copies_keep_recall_and_exact_scores() {
+        // 37 dimensions: not a multiple of any SIMD step. Uniform data, because
+        // on clusters one small graph's recall moves 0.03 by luck either way.
+        let (dim, mut rng) = (37, StdRng::seed_from_u64(31));
+        let data: Vec<Vec<f32>> = (0..2100)
+            .map(|_| (0..dim).map(|_| rng.gen_range(-1.0f32..1.0)).collect())
+            .collect();
+        let (data, queries) = data.split_at(2000);
+        let mut flat = FlatIndex::new(dim, Metric::Cosine);
+        let mut hs = [false, true].map(|on| with_copies(dim, Metric::Cosine, 100, on));
+        for (i, v) in data.iter().enumerate() {
+            flat.insert(format!("v{i}"), v.clone(), HashMap::new())
+                .unwrap();
+            for h in &mut hs {
+                h.insert(format!("v{i}"), v.clone(), HashMap::new())
+                    .unwrap();
+            }
+        }
+        assert!(hs[0].codes.is_empty() && hs[0].scales.is_empty());
+        assert_copies_current(&hs[1]);
+        let recall = hs.each_ref().map(|h| {
+            let mut hit = 0;
+            for q in queries {
+                let truth: HashSet<_> = flat
+                    .search(q, 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                let hits = h.search(q, 10).unwrap();
+                assert_eq!(hits.len(), 10);
+                assert_exact(h, q, &hits);
+                hit += hits.iter().filter(|r| truth.contains(&r.id)).count();
+            }
+            hit as f64 / (10 * queries.len()) as f64
+        });
+        assert!(
+            recall[0] > 0.98 && recall[1] > recall[0] - 0.01,
+            "{recall:?}"
+        );
+    }
+
+    #[test]
+    fn test_copies_follow_replaced_and_reused_nodes() {
+        let (dim, mut rng) = (19, StdRng::seed_from_u64(32));
+        let mut h = with_copies(dim, Metric::Cosine, 100, true);
+        let data = clustered(&mut rng, dim, 3 * VEC_BLOCK);
+        let n = 2 * VEC_BLOCK; // crosses a block edge
+        for (i, v) in data[..n].iter().enumerate() {
+            h.insert(format!("v{i}"), v.clone(), HashMap::new())
+                .unwrap();
+        }
+        for i in (0..n).step_by(3) {
+            h.insert(format!("v{i}"), data[n + i / 3].clone(), HashMap::new())
+                .unwrap();
+        }
+        for i in (1..n).step_by(3) {
+            h.delete(&format!("v{i}")).unwrap();
+            h.insert(
+                format!("new{i}"),
+                data[n + i / 3].iter().map(|x| -x).collect(),
+                HashMap::new(),
+            )
+            .unwrap();
+        }
+        assert_eq!(h.ids.len(), n);
+        assert_copies_current(&h);
+        for i in (1..n).step_by(3) {
+            let q: Vec<f32> = data[n + i / 3].iter().map(|x| -x).collect();
+            let hits = h.search(&q, 1).unwrap();
+            assert_eq!(hits[0].id, format!("new{i}"));
+        }
+    }
+
+    #[test]
+    fn test_copies_score_exactly_when_most_nodes_are_deleted() {
+        // Deleted nodes fill ef, so search falls back to the live nodes the
+        // walk met. Those need exact scores too.
+        let (dim, mut rng) = (24, StdRng::seed_from_u64(33));
+        let mut h = with_copies(dim, Metric::Cosine, 50, true);
+        let data = clustered(&mut rng, dim, 1000);
+        for (i, v) in data.iter().enumerate() {
+            h.insert(format!("v{i}"), v.clone(), HashMap::new())
+                .unwrap();
+        }
+        for i in (0..1000).filter(|i| i % 19 != 7) {
+            h.delete(&format!("v{i}")).unwrap();
+        }
+        let mut filled = 0;
+        for q in &data[..40] {
+            let hits = h.search(q, 20).unwrap();
+            assert_exact(&h, q, &hits);
+            filled += hits.len();
+        }
+        assert!(filled > 40 * 3, "the fallback found live nodes: {filled}");
+    }
+
+    #[test]
+    fn test_copies_with_zero_and_non_finite_vectors() {
+        for on in [false, true] {
+            let mut h = with_copies(3, Metric::Cosine, 50, on);
+            for (id, v) in [
+                ("zero", [0.0, 0.0, 0.0]),
+                ("x", [2.0, 0.0, 0.0]),
+                ("tiny", [0.0, 1e-30, 0.0]),
+                ("nan", [f32::NAN, 1.0, 0.0]),
+                ("inf", [0.0, f32::INFINITY, 1.0]),
+                ("xy", [1.0, 1.0, 0.0]),
+            ] {
+                h.insert(id.into(), v.to_vec(), HashMap::new()).unwrap();
+            }
+            let hits = h.search(&[1.0, 0.0, 0.0], 3).unwrap();
+            assert_eq!(
+                (hits[0].id.as_str(), hits[1].id.as_str()),
+                ("x", "xy"),
+                "copies={on}"
+            );
+            assert_eq!(hits[0].score, 0.0);
+            let zero = h.search(&[0.0; 3], 2).unwrap();
+            assert!(zero.iter().all(|r| r.score == 1.0), "copies={on}");
+        }
+    }
+
+    #[test]
+    fn test_load_derives_copies_and_saves_none() {
+        // An index saved without copies (0.6.7, x86) loads with them, and the
+        // other way round. Five blocks and a bit, so several threads load.
+        let (dim, mut rng) = (21, StdRng::seed_from_u64(34));
+        let data = clustered(&mut rng, dim, 5 * VEC_BLOCK + 7);
+        for saved in [false, true] {
+            let mut h = with_copies(dim, Metric::Cosine, 150, saved);
+            let mut store = Vec::new();
+            for (i, v) in data.iter().enumerate() {
+                put_all(&mut [&mut h], &mut store, &format!("v{i}"), v.clone());
+            }
+            let kinds: Vec<u32> = h
+                .snapshot_sections()
+                .unwrap()
+                .1
+                .iter()
+                .map(|(k, _)| *k)
+                .collect();
+            assert_eq!(kinds.len(), 9, "no section for the copies: {kinds:?}");
+            // Without saved norms, load derives them too.
+            for drop_norms in [false, true] {
+                for loads in [false, true] {
+                    let mut l = reload_as(&h, &store, loads, |s| {
+                        if drop_norms {
+                            s.last_mut().unwrap().0 = 999;
+                        }
+                    })
+                    .unwrap();
+                    assert_eq!((&l.vectors, &l.norms), (&h.vectors, &h.norms));
+                    assert_eq!(l.links0, h.links0);
+                    if loads {
+                        assert_copies_current(&l);
+                    } else {
+                        assert!(l.codes.is_empty() && l.scales.is_empty());
+                    }
+                    put_all(&mut [&mut l], &mut store.clone(), "new", vec![0.5; dim]);
+                    let hits = l.search(&[0.5; 21], 5).unwrap();
+                    assert_eq!(hits[0].id, "new");
+                    assert_exact(&l, &[0.5; 21], &hits);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_load_fails_on_a_bad_vector_in_any_block() {
+        let dim = 4;
+        let mut h = with_copies(dim, Metric::Cosine, 150, true);
+        let mut store = Vec::new();
+        for i in 0..4 * VEC_BLOCK {
+            put_all(
+                &mut [&mut h],
+                &mut store,
+                &format!("v{i}"),
+                vec![i as f32, 1.0, 2.0, 3.0],
+            );
+        }
+        assert!(reload(&h, &store, |_| {}).is_some());
+        assert!(
+            reload(&h, &store[..store.len() - 1], |_| {}).is_none(),
+            "missing slot"
+        );
+        for at in [0, VEC_BLOCK + 3, store.len() - 1] {
+            for len in [dim - 1, dim + 1] {
+                let mut bad = store.clone();
+                bad[at].resize(len, 0.0);
+                assert!(reload(&h, &bad, |_| {}).is_none(), "{len} floats at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_copies_are_for_cosine_up_to_the_dot_limit() {
+        use crate::distance::int8;
+        let on = |dim, metric| with_copies(dim, metric, 50, true).config.copies;
+        assert!(on(8, Metric::Cosine) && on(int8::MAX_DIM, Metric::Cosine));
+        assert!(!on(int8::MAX_DIM + 1, Metric::Cosine));
+        assert!(!on(8, Metric::Euclidean) && !on(8, Metric::DotProduct));
+        assert!(!with_copies(8, Metric::Cosine, 50, false).config.copies);
+        assert_eq!(HnswConfig::default().copies, int8::fast());
     }
 
     #[test]

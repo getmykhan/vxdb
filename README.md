@@ -212,7 +212,7 @@ Every result returns `{"id", "score", "metadata", "document"}`.
 
 ### The persistence stack
 
-`path=` turns on three layers: vectors in a memory-mapped file, metadata and documents in SQLite, and a write-ahead log that replays on open for crash recovery. HNSW collections also keep a copy of their graph in `index.vxs`, so open loads the graph instead of rebuilding it from the stored vectors. That file is a cache: open checks it against the stored rows, patches in what changed since it was written, and rebuilds when it is missing, stale or from another store. The entire hot path (distance computation, HNSW traversal, BM25 scoring, mmap I/O) is pure Rust, called from Python via PyO3 with no serialization and no subprocess. Search releases the GIL, so concurrent queries run in parallel across cores.
+`path=` turns on three layers: vectors in a memory-mapped file, metadata and documents in SQLite, and a write-ahead log that replays on open for crash recovery. HNSW collections also keep a copy of their graph in `index.vxs`, so open loads the graph instead of rebuilding it from the stored vectors. That file is a cache: open checks it against the stored rows, patches in what changed since it was written, and rebuilds when it is missing, stale or from another store. On ARM chips, cosine HNSW walks the graph on a 1-byte copy of each vector and scores the final candidates on the full vectors, so the scores you get back are exact. The entire hot path (distance computation, HNSW traversal, BM25 scoring, mmap I/O) is pure Rust, called from Python via PyO3 with no serialization and no subprocess. Search releases the GIL, so concurrent queries run in parallel across cores.
 
 ### Closing
 
