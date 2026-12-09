@@ -368,7 +368,7 @@ results = collection.hybrid_query(
 | **Embedded mode**                | **PyO3, true in-process**   | In-process                  | In-process              | Python-only local mode    | No            | Milvus Lite             | Subprocess (downloads Go binary) | SWIG bindings |
 | **Server mode**                  | **Yes**                     | No                          | Yes                     | Yes                       | Cloud only    | Yes                     | Yes                         | No            |
 | **`pip install` just works**     | **Yes**                     | Yes                         | Yes                     | Yes (local mode)          | N/A (SaaS)    | Yes (Milvus Lite)       | Yes (Linux/macOS)           | Yes           |
-| **Python dependencies**          | **None (zero)**             | None (zero-dep)             | Several                 | numpy, grpcio, etc.       | N/A           | grpcio, protobuf, etc.  | grpcio, etc.                | numpy         |
+| **Python dependencies**          | **None (zero)**             | numpy                       | Several                 | numpy, grpcio, etc.       | N/A           | grpcio, protobuf, etc.  | grpcio, etc.                | numpy         |
 | **Wheel size**                   | **~1.5 MB**                 | ~17 MB                      | ~20 MB                  | ~50 MB                    | N/A           | ~50 MB+                 | ~100 MB+ (downloads binary) | ~20 MB        |
 | **Startup time**                 | **<10 ms**                  | <100 ms                     | <500 ms                 | ~1-3 s (server)           | N/A           | ~5-10 s (server)        | ~3-5 s (server)             | <10 ms        |
 | **Hybrid search**                | **Built-in BM25 + RRF**    | BM25 + RRF + weighted       | RRF (dense+sparse)      | RRF, DBSF                 | Sparse+dense  | Sparse vectors          | BM25 + RRF                  | No            |
@@ -383,32 +383,51 @@ results = collection.hybrid_query(
 | **Runs offline**                 | **Yes**                     | Yes                         | Yes                     | Yes                       | No            | Yes                     | Yes                         | Yes           |
 | **License**                      | **Apache 2.0**              | Apache 2.0                  | Apache 2.0              | Apache 2.0                | Proprietary   | Apache 2.0              | BSD-3                       | MIT           |
 
-### Measured at 100,000 vectors
+### Benchmarks
 
-Each engine ran in its own Docker container on an M4 Mac mini (10 cores) in December 2026. The data is 100,000 arXiv title embeddings (InstructorXL, 768-d) with 1,000 held-out queries: cosine, top-100, one query thread, median of 3 runs. Every HNSW engine used m=16 and ef_construction=200. The vxdb rows are 0.6.6.
+Each engine ran alone in a Docker container on an M4 Mac mini in December 2026. The data is arXiv title embeddings (InstructorXL, 768-d, cosine) at 10,000 and 100,000 vectors. One thread sent 1,000 held-out queries in a loop, each asking for the top 100. Numbers are medians of 3 runs, and bold marks the best in each column.
 
-**HNSW (approximate)**, ef_search=150 for every engine:
+**Exact search** is vxdb's default. Every engine here returns the true top 100:
 
-| Engine                             | Recall@100 ↑ | QPS ↑     | p99 ms ↓ | Insert vec/s ↑ | Reopen s ↓ |
-| ---------------------------------- | ------------ | --------- | -------- | -------------- | ---------- |
-| vxdb                               | 0.914        | 1,396     | 1.11     | 1,819          | 0.057      |
-| zvec 0.8.1                         | 0.955        | 1,396     | 1.18     | 3,772          | **0.007**  |
-| Qdrant Edge 0.9.0 (beta)           | **0.956**    | 1,002     | 1.87     | 3,500          | 0.096      |
-| Chroma 1.5.9                       | 0.942        | 538       | 2.93     | 2,234          | 0.079      |
-| FAISS 1.16.1 (library, in-memory)  | 0.950        | **1,772** | **0.72** | **4,717**      | n/a        |
+| Engine                            | QPS, 10k ↑ | QPS, 100k ↑ | p99 ms, 100k ↓ | Insert vec/s, 100k ↑ | Reopen s, 100k ↓ |
+| --------------------------------- | ---------- | ----------- | -------------- | -------------------- | ---------------- |
+| vxdb 0.6.7                        | **1,881**  | **203**     | **7.65**       | 197,134              | 0.063            |
+| Qdrant Edge 0.9.0 (beta)          | 1,493      | 172         | 9.33           | 43,788               | 0.122            |
+| FAISS 1.16.1 (library, in-memory) | 1,095      | 153         | 11.21          | **903,743**          | n/a              |
+| zvec 0.8.1                        | 1,043      | 83          | 15.97          | 40,184               | **0.021**        |
+| LanceDB 0.42.1 (no index)         | 213        | 29          | 49.71          | 268,781              | 0.036            |
+| sqlite-vec 0.1.9                  | 104        | 10          | 132.47         | 17,719               | 0.092            |
 
-At the same ef_search, vxdb finds fewer of the true top 100. Raising vxdb's ef_search to 300 lifts recall@100 to 0.960 at 876 QPS (p99 1.64 ms), so at equal recall zvec and Qdrant Edge answer faster. vxdb still runs about twice Chroma's speed at Chroma's recall. vxdb builds the graph on one thread. turbovec 1.1.2 reaches 2,801 QPS at 0.958 recall by storing 4-bit codes and using 3.7 cores per query, so it sits on a different trade-off.
+At 100k, a FAISS query used 8 cores and a LanceDB query 7. The others used one.
 
-**Exact search** (recall 1.000 for every engine):
+**Install size**, in a fresh Python 3.12 environment on linux/arm64:
 
-| Engine                         | QPS ↑   | p99 ms ↓ | Cores per query | Insert vec/s ↑ | Reopen s ↓ |
-| ------------------------------ | ------- | -------- | --------------- | -------------- | ---------- |
-| vxdb flat                      | **195** | **8.97** | 1.0             | 202,557        | 0.059      |
-| Qdrant Edge flat               | 172     | 9.33     | 1.0             | 43,788         | 0.122      |
-| FAISS IndexFlat (library)      | 153     | 11.21    | 8.2             | **903,743**    | n/a        |
-| zvec flat                      | 83      | 15.97    | 1.0             | 40,184         | **0.021**  |
-| LanceDB 0.42.1 (no index)      | 29      | 49.71    | 7.0             | 268,781        | 0.036      |
-| sqlite-vec 0.1.9               | 10      | 132.47   | 1.0             | 17,719         | 0.092      |
+| Package               | Python dependencies ↓ | Installed, with dependencies ↓ |
+| --------------------- | --------------------- | ------------------------------ |
+| sqlite-vec 0.1.9      | **0**                 | **0.2 MB**                     |
+| vxdb 0.6.7            | **0**                 | 3.3 MB                         |
+| qdrant-edge-py 0.9.0  | **0**                 | 33 MB                          |
+| faiss-cpu 1.16.1      | 2                     | 87 MB                          |
+| zvec 0.8.1            | 1                     | 91 MB                          |
+| chromadb 1.5.9        | 83                    | 356 MB                         |
+| lancedb 0.42.1        | 15                    | 415 MB                         |
+
+**HNSW (approximate)**, with m=16, ef_construction=200 and ef_search=150 unless noted. Higher ef_search finds more true matches and takes longer per query:
+
+| Engine                            | Recall@100, 10k ↑ | QPS, 10k ↑ | Recall@100, 100k ↑ | QPS, 100k ↑ | Insert vec/s, 100k ↑ | Reopen s, 100k ↓ |
+| --------------------------------- | ----------------- | ---------- | ------------------ | ----------- | -------------------- | ---------------- |
+| vxdb 0.6.7                        | 0.963             | **3,754**  | 0.914              | **1,781**   | 1,819                | 0.058            |
+| vxdb 0.6.7, ef_search=275         | **0.986**         | 2,456      | **0.956**          | 1,109       | 1,819                | 0.058            |
+| zvec 0.8.1                        | 0.985             | 2,470      | 0.955              | 1,399       | 3,760                | **0.007**        |
+| Qdrant Edge 0.9.0 (beta)          | 0.984             | 1,984      | **0.956**          | 1,002       | 3,500                | 0.096            |
+| Chroma 1.5.9                      | 0.978             | 697        | 0.942              | 538         | 2,234                | 0.079            |
+| FAISS 1.16.1 (library, in-memory) | 0.983             | 3,349      | 0.950              | **1,772**   | **4,717**            | n/a              |
+
+At ef_search=150, vxdb answers faster than the other databases and finds fewer of the true top 100. Raise ef_search to 275 and its recall matches theirs. There it runs level with zvec at 10k, 21% behind zvec at 100k, and ahead of Qdrant Edge and Chroma at both sizes. vxdb builds its graph on one thread and has the slowest HNSW insert here.
+
+turbovec 1.1.2 stores 4-bit codes instead of full vectors. It reached 5,193 QPS at 0.961 recall at 10k, and 2,801 QPS at 0.958 at 100k using 3.7 cores per query.
+
+vxdb and zvec HNSW ran on December 8, the rest on December 7. zvec HNSW ran on both days and its QPS agreed within 2%.
 
 ## API Reference
 
