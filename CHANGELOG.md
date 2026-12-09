@@ -5,6 +5,20 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.9] - 2026-12-09
+
+Affects: Both (docs only)
+
+### Changed
+
+- The README benchmarks show the 1-byte HNSW walk from 0.6.8, measured on an
+  M4 Mac mini next to zvec 0.8.1 in the same session. At equal recall, vxdb's
+  HNSW search runs 2.0x as fast as zvec's at 10k vectors and 1.8x at 100k, and
+  vxdb inserts 1.6x as fast on one thread.
+
+The code matches 0.6.8. The v0.6.8 tag never reached PyPI: we stopped its
+release so the PyPI page would carry these numbers.
+
 ## [0.6.8] - 2026-12-08
 
 Affects: Database (HNSW cosine search and insert on ARM, every persistent HNSW open)
