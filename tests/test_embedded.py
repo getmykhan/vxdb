@@ -856,3 +856,142 @@ def test_store_from_065_gains_snapshot(tmp_path):
         assert _top5(db.get_collection("c"), vecs[:20]) == before
     assert len(json.loads((coll / "config.json").read_text())["uid"]) == 32
     assert (coll / "index.vxs").exists()
+
+
+# Keyword index saved in text.vxs (fast-reopen patch 2).
+
+
+def test_upsert_without_document_keeps_it_after_reopen(tmp_path):
+    with vxdb.Database(path=str(tmp_path)) as db:
+        c = db.create_collection("c", dimension=3)
+        c.upsert(ids=["a"], vectors=[[1.0, 0.0, 0.0]], documents=["red fox"])
+        c.upsert(ids=["a"], vectors=[[0.0, 1.0, 0.0]])
+        assert c.query(vector=[0.0, 1.0, 0.0], top_k=1)[0]["document"] == "red fox"
+    with vxdb.Database(path=str(tmp_path)) as db:
+        c = db.get_collection("c")
+        assert [h["id"] for h in c.keyword_search(query="fox", top_k=5)] == ["a"]
+        assert c.query(vector=[0.0, 1.0, 0.0], top_k=1)[0]["document"] == "red fox"
+
+
+@pytest.mark.parametrize("index", ["flat", "hnsw"])
+def test_keyword_search_survives_close_and_reopen(tmp_path, index):
+    # 2,000 documents: past what close may leave for the next open to re-tokenize.
+    n = 2000
+    docs = [f"u{i} w{i % 7} w{i % 11}" for i in range(n)]
+    rng = random.Random(2)
+    with vxdb.Database(path=str(tmp_path)) as db:
+        c = db.create_collection("c", dimension=8, index=index)
+        c.upsert(
+            ids=[f"d{i}" for i in range(n)],
+            vectors=[[rng.uniform(-1, 1) for _ in range(8)] for _ in range(n)],
+            documents=docs,
+        )
+        before = [c.keyword_search(query=q, top_k=10) for q in ["w1", "w2 w3", "u5"]]
+    assert (tmp_path / "collections" / "c" / "text.vxs").exists()
+    with vxdb.Database(path=str(tmp_path)) as db:
+        c = db.get_collection("c")
+        assert [c.keyword_search(query=q, top_k=10) for q in ["w1", "w2 w3", "u5"]] == before
+
+
+# Fast reopen (patch 3): change log replay, lazy keyword index, saved 1-byte copies.
+
+
+def _notes_store(path, index, n=300):
+    rng = random.Random(3)
+    db = vxdb.Database(path=str(path))
+    c = db.create_collection("c", dimension=8, index=index)
+    c.upsert(
+        ids=[f"d{i}" for i in range(n)],
+        vectors=[[rng.uniform(-1, 1) for _ in range(8)] for _ in range(n)],
+        documents=[f"note {i} file f{i % 7}" for i in range(n)],
+        metadata=[{"file": f"f{i % 7}", "ok": i % 3 == 0} for i in range(n)],
+    )
+    return db, c
+
+
+_ASKS = [
+    {},
+    {"filter": {"file": {"$eq": "f2"}}},
+    {"filter": {"$and": [{"ok": {"$eq": True}}, {"file": {"$in": ["f1", "f4"]}}]}},
+]
+
+
+def _answers(c):
+    q = [0.3, -0.2, 0.5, 0.1, -0.4, 0.2, 0.0, 0.6]
+    return [c.query(vector=q, top_k=10, **a) for a in _ASKS] + [c.keyword_search(query="f3", top_k=10)]
+
+
+@pytest.mark.parametrize("index", ["flat", "hnsw"])
+def test_reopen_keeps_filtered_results_and_metadata(tmp_path, index):
+    db, c = _notes_store(tmp_path, index)
+    before = _answers(c)
+    db.close()
+    with vxdb.Database(path=str(tmp_path)) as db:
+        assert _answers(db.get_collection("c")) == before
+
+
+@pytest.mark.parametrize("index", ["flat", "hnsw"])
+def test_writes_from_a_process_that_never_closed_survive_reopen(tmp_path, index):
+    db, c = _notes_store(tmp_path, index)
+    db.close()
+    code = f"""
+import os, vxdb
+c = vxdb.Database(path={str(tmp_path)!r}).get_collection("c")
+c.upsert(ids=["new"], vectors=[[1.0] * 8], documents=["zebra crossing"], metadata=[{{"file": "f9"}}])
+c.upsert(ids=["d5"], vectors=[[-1.0] * 8], metadata=[{{"file": "moved"}}])
+c.delete(ids=["d6"])
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+    with vxdb.Database(path=str(tmp_path)) as db:
+        c = db.get_collection("c")
+        assert c.count() == 300
+        assert c.query(vector=[1.0] * 8, top_k=1, filter={"file": {"$eq": "f9"}})[0]["id"] == "new"
+        hit = c.query(vector=[-1.0] * 8, top_k=1)[0]
+        assert (hit["id"], hit["metadata"], hit["document"]) == ("d5", {"file": "moved"}, "note 5 file f5")
+        assert "d6" not in {h["id"] for h in c.query(vector=[0.0] * 7 + [1.0], top_k=300)}
+        assert [h["id"] for h in c.keyword_search(query="zebra", top_k=5)] == ["new"]
+
+
+def test_keyword_search_sees_writes_made_before_its_first_use(tmp_path):
+    db, c = _notes_store(tmp_path, "hnsw")
+    db.close()
+    with vxdb.Database(path=str(tmp_path)) as db:
+        c = db.get_collection("c")
+        c.upsert(ids=["late"], vectors=[[0.5] * 8], documents=["walrus sighting"])
+        c.delete(ids=["d3"])
+        assert [h["id"] for h in c.keyword_search(query="walrus", top_k=5)] == ["late"]
+        assert "d3" not in {h["id"] for h in c.keyword_search(query="f3", top_k=300)}
+    with vxdb.Database(path=str(tmp_path)) as db:
+        assert [h["id"] for h in db.get_collection("c").keyword_search(query="walrus", top_k=5)] == ["late"]
+
+
+def _has_copies():
+    import platform
+
+    if platform.machine().lower() not in ("aarch64", "arm64"):
+        return False
+    if sys.platform == "darwin":
+        return True
+    try:
+        return "asimddp" in open("/proc/cpuinfo").read()
+    except OSError:
+        return False
+
+
+def test_codes_file_only_where_cosine_copies_run(tmp_path):
+    rng = random.Random(4)
+    vecs = [[rng.uniform(-1, 1) for _ in range(16)] for _ in range(300)]
+    with vxdb.Database(path=str(tmp_path)) as db:
+        db.create_collection("cos", dimension=16, metric="cosine", index="hnsw").upsert(
+            ids=[f"v{i}" for i in range(300)], vectors=vecs
+        )
+        db.create_collection("l2", dimension=16, metric="l2", index="hnsw").upsert(
+            ids=[f"v{i}" for i in range(300)], vectors=vecs
+        )
+        before = [h["id"] for h in db.get_collection("cos").query(vector=vecs[7], top_k=5)]
+    cols = tmp_path / "collections"
+    assert (cols / "cos" / "codes.vxc").exists() == _has_copies()
+    assert not (cols / "l2" / "codes.vxc").exists()
+    with vxdb.Database(path=str(tmp_path)) as db:
+        assert [h["id"] for h in db.get_collection("cos").query(vector=vecs[7], top_k=5)] == before

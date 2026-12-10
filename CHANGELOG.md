@@ -5,6 +5,91 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Both (every open of a persistent collection, including agent hooks
+that reopen a store; persistent writes and closes; one fix to persistent
+upserts)
+
+### Changed
+
+- **Opening a persistent collection reads only what changed since its last
+  save.** `store.db` now logs the id of every write. The saved HNSW graph
+  (`index.vxs`) and the saved keyword index (`text.vxs`) record the last
+  change they cover, so open replays only later changes. Open maps
+  `vectors.vex` instead of reading it into memory. Metadata loads as queries
+  need it, and the keyword index loads on the first keyword or hybrid query.
+  On ARM, HNSW cosine collections also save their 1-byte copies in
+  `codes.vxc`, so open no longer encodes every vector. Measured in Docker on
+  an M4 Mac mini against 0.6.9 in the same session, 768-d vectors with
+  documents and metadata, fresh process per open, median of 15:
+
+  | 100k rows | 0.6.9 | now |
+  |---|---|---|
+  | open, HNSW ↓ | 251 ms | 8.2 ms |
+  | open, flat ↓ | 289 ms | 2.5 ms |
+  | open + first query, HNSW, cold page cache ↓ | 303 ms | 68 ms |
+  | agent hook: open, query, write, close ↓ | 321 ms | 19 ms |
+  | memory after open, HNSW ↓ | 528 MB | 37 MB |
+  | memory per process, two processes on one store ↓ | 536 MB | 237 MB |
+
+  At 10k rows, an HNSW open goes from 38.5 ms to 1.3 ms and the agent hook
+  from 51 ms to 18 ms. At 1M rows (HNSW with documents, median of 5), open
+  goes from 4.4 s to 119 ms, the agent hook from 4.4 s to 92 ms, memory after
+  open from 5.2 GB to 412 MB, and two processes on one store from 5.2 GB to
+  1.4 GB each. A full hook process (Python start, import, open, query, write,
+  close) takes 35 ms instead of 311 ms at 100k. In the README benchmark at
+  100k, reopen drops from 0.043 s to 0.006 s (HNSW) and from 0.059 s to
+  0.012 s (flat), ahead of every engine there. Results match 0.6.9: a store
+  0.6.9 wrote returns the same ids for vector, filtered and keyword queries
+  on its first open here and after that open saves, at 100k and 1M. HNSW
+  recall@100 stays at 0.96 (10k), 0.90 (100k) and 0.88 (1M), and
+  steady-state HNSW search, HNSW inserts and flat search up to 100k run at
+  0.6.9's speed.
+
+  What it costs:
+
+  - The first query after an open reads its pages from the mapped files:
+    3.3 ms instead of 0.4 ms at 100k HNSW, 18 ms instead of 5 ms at 100k
+    flat. With a cold page cache it takes 49 ms (HNSW) and 91 ms (flat), and
+    288 ms at 1M HNSW. The pages keep loading over the next queries: the
+    first 500 top-100 queries at 100k HNSW take 44 ms longer in total.
+  - Flat search scans the mapped `vectors.vex`. Where Linux backs memory with
+    transparent huge pages by default (Docker Desktop does), 0.6.9's
+    in-memory copy sat on 2 MB pages and the mapping sits on 4 KB pages, so a
+    flat query at 1M rows takes 51 ms instead of 49 ms. HNSW search is
+    unaffected.
+  - The first keyword or hybrid query loads the keyword index: 37 ms at 100k
+    instead of 6 ms, and 722 ms at 1M instead of 176 ms.
+  - On ARM, `codes.vxc` takes 77 MB at 100k rows (768-d), so an HNSW store
+    with documents grows from 341 MB to 443 MB (3.4 GB to 4.4 GB at 1M).
+  - A close that saves syncs SQLite's journal and the copies first, so a
+    crash can't leave a saved index that claims writes the store lost: 35 ms
+    instead of 17 ms at 100k HNSW, and 141 ms instead of 63 ms after a bulk
+    write with documents (4.2 s instead of 1.1 s after loading 1M rows). A
+    close after a few writes doesn't save.
+  - A persistent delete takes 7.0 µs instead of 5.4 µs (the change log).
+  - Bulk inserts into a flat collection run 30% slower: 143,400 vectors/s
+    instead of 204,784 at 100k in the README benchmark (768-d, no
+    documents). That is 0.70 s instead of 0.49 s for 100k rows, still 3.6x
+    zvec and 3.3x Qdrant Edge. HNSW inserts are unaffected (6,225/s instead of
+    6,064).
+  - Keyword search at 10k rows takes 394 µs instead of 365 µs at p50 (100k is
+    faster: 3.9 ms instead of 4.5 ms).
+  - The first open after upgrading reads every row once and saves: 165 ms at
+    100k HNSW with documents, where 0.6.9 took 246 ms on every open. Later
+    opens take 8.4 ms.
+  - Going back to 0.6.9 works: it reads stores this version wrote and returns
+    the same results. Its writes keep adding to the change log, which grows
+    until this version opens the store again.
+
+### Fixed
+
+- An upsert without a document keeps the row's stored document. 0.6.9
+  cleared it on disk while keyword search in the same process still found the
+  row, so the row dropped out of keyword results after a reopen. To clear a
+  document, delete the row and insert it again.
+
 ## [0.6.9] - 2026-12-09
 
 Affects: Both (docs only)

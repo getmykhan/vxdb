@@ -35,7 +35,7 @@ CORE = [("HNSW index", "approximate ANN"), ("Flat index", "exact search"),
         ("Hybrid search", "rank fusion, RRF k=60"), ("Metadata filter", "10 operators")]
 HYB = 4
 STORE = [("mmap vectors", "vectors.vex", "cyl"), ("SQLite", "store.db, metadata", "cyl"),
-         ("Write-ahead log", "vxdb.wal", "doc"), ("Graph snapshot", "index.vxs, HNSW", "doc")]
+         ("Write-ahead log", "vxdb.wal", "doc"), ("Saved indexes", "index.vxs, text.vxs", "doc")]
 FACTS = [("1.5 MB", "native wheel"), ("0", "Python dependencies"), ("<10 ms", "to start")]
 TAG = "The vector database that fits in your pocket. Fast enough to be memory in the loop."
 PERSIST = "persist: Database(path=...)"

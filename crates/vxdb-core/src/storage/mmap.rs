@@ -2,11 +2,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use memmap2::{Mmap, MmapMut};
+use memmap2::{Mmap, MmapMut, MmapOptions};
 
 use crate::error::{VexError, VexResult};
 
-const HEADER_SIZE: usize = 16; // 4 bytes magic + 4 bytes dimension + 4 bytes count + 4 bytes reserved
+pub(crate) const HEADER_SIZE: usize = 16; // 4 bytes magic + 4 bytes dimension + 4 bytes count + 4 bytes reserved
 const MAGIC: [u8; 4] = *b"VEXV";
 
 /// Memory-mapped vector storage.
@@ -161,6 +161,13 @@ impl MmapVectorStorage {
         Ok(unsafe { Mmap::map(&self.file)? })
     }
 
+    /// A private (copy-on-write) mapping of the whole file: reads share the
+    /// page cache with every process, writes stay in this one. The file only
+    /// grows, so the mapped bytes never change under it.
+    pub fn map_private(&self) -> VexResult<MmapMut> {
+        Ok(unsafe { MmapOptions::new().map_copy(&self.file)? })
+    }
+
     /// Read one vector from a mapping. Bounds come from the mapped header, not
     /// the count cached at open, so rows another process appended later load too.
     pub fn read(&self, mmap: &Mmap, index: usize) -> VexResult<Vec<f32>> {
@@ -294,11 +301,7 @@ mod tests {
 
         let mut store = MmapVectorStorage::create(&path, 2).unwrap();
         let indices = store
-            .append_batch(&[
-                vec![1.0, 2.0],
-                vec![3.0, 4.0],
-                vec![5.0, 6.0],
-            ])
+            .append_batch(&[vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]])
             .unwrap();
         assert_eq!(indices, vec![0, 1, 2]);
         assert_eq!(store.count(), 3);
