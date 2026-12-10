@@ -1,3 +1,4 @@
+pub mod codes;
 pub mod metadata;
 pub mod mmap;
 pub mod persistent;

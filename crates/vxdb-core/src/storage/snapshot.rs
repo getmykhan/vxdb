@@ -7,17 +7,27 @@
 //! (`TRAILER` + the file length u64, the last 16 bytes).
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
-use std::ops::Range;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::{Deref, Range};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use memmap2::Mmap;
 
 pub const MAGIC: [u8; 8] = *b"VXSNAP\0\0";
 pub const VERSION: u32 = 1;
 pub const TRAILER: [u8; 8] = *b"VXSNEND\0";
-const FILE: &str = "index.vxs";
-const TMP_PREFIX: &str = "index.vxs.tmp-";
+/// The HNSW graph.
+pub const GRAPH: &str = "index.vxs";
+/// The keyword index, saved on its own budget so a graph save doesn't
+/// rewrite it.
+pub const TEXT: &str = "text.vxs";
+/// Map store files instead of copying them: where a save can rename a new
+/// file over one another process maps, and the bytes on disk are the values in
+/// memory. Elsewhere (Windows, big-endian) open copies, as up to 0.6.9.
+pub const MAP_FILES: bool = cfg!(all(unix, target_endian = "little"));
 const HEADER_LEN: usize = 128;
 const ENTRY_LEN: usize = 24;
 const ALIGN: usize = 64;
@@ -35,6 +45,18 @@ pub enum SectionKind {
     Links0 = 7,
     LinksUp = 8,
     Norms = 9,
+    // The keyword index (`hybrid::Bm25Index`), flat and HNSW collections.
+    Bm25Terms = 10,
+    Bm25Postings = 11,
+    Bm25DocTerms = 12,
+    Bm25Docs = 13,
+    Bm25Ids = 14,
+    Bm25Free = 15,
+    Bm25Counts = 16,
+    /// Open-addressing table from id hash to node (`index::ids::IdMap`).
+    IdTable = 17,
+    /// Each node's 1-byte copy scale, beside `codes.vxc`.
+    Scales = 18,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -106,14 +128,14 @@ impl Header {
     }
 }
 
-/// Write `dir/index.vxs` through a tmp file, fsync and rename, so a crash
-/// leaves the old file or the new one, never half of one.
-pub fn write(dir: &Path, header: &Header, sections: &[(u32, &[u8])]) -> io::Result<()> {
+/// Write `dir/file` through a tmp file, fsync and rename, so a crash leaves
+/// the old file or the new one, never half of one.
+pub fn write(dir: &Path, file: &str, header: &Header, sections: &[(u32, &[u8])]) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("{TMP_PREFIX}{}-{n}", std::process::id()));
+    let tmp = dir.join(format!("{file}.tmp-{}-{n}", std::process::id()));
     let written =
-        write_file(&tmp, header, sections).and_then(|()| fs::rename(&tmp, dir.join(FILE)));
+        write_file(&tmp, header, sections).and_then(|()| fs::rename(&tmp, dir.join(file)));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -151,16 +173,46 @@ fn write_file(path: &Path, header: &Header, sections: &[(u32, &[u8])]) -> io::Re
     w.into_inner().map_err(|e| e.into_error())?.sync_all()
 }
 
+/// A snapshot's bytes: mapped, or read into memory where mapping isn't used.
+pub enum Bytes {
+    Owned(Vec<u8>),
+    Mapped(Mmap),
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Owned(v) => v,
+            Bytes::Mapped(m) => m,
+        }
+    }
+}
+
 pub struct Snapshot {
     pub header: Header,
-    buf: Vec<u8>,
+    buf: Arc<Bytes>,
     sections: Vec<(u32, Range<usize>)>,
 }
 
 impl Snapshot {
-    /// The snapshot in `dir`, or `None` if it's missing or structurally bad.
-    pub fn read(dir: &Path) -> Option<Snapshot> {
-        let buf = fs::read(dir.join(FILE)).ok()?;
+    /// The snapshot `dir/file`, or `None` if it's missing or structurally bad.
+    pub fn read(dir: &Path, file: &str) -> Option<Snapshot> {
+        Self::read_with(dir, file, MAP_FILES)
+    }
+
+    /// `read`, mapping the file or copying it into memory.
+    pub fn read_with(dir: &Path, file: &str, map: bool) -> Option<Snapshot> {
+        let path = dir.join(file);
+        let buf = if map {
+            let f = File::open(path).ok()?;
+            // SAFETY: a save writes a whole new file under a tmp name and
+            // renames it in; nothing writes into a snapshot in place, so the
+            // mapped bytes never change. Indexes still bounds-check every read.
+            Bytes::Mapped(unsafe { Mmap::map(&f) }.ok()?)
+        } else {
+            Bytes::Owned(fs::read(path).ok()?)
+        };
         let n = buf.len();
         if n < HEADER_LEN + 16 || buf[n - 16..n - 8] != TRAILER || u64_at(&buf, n - 8) != n as u64 {
             return None;
@@ -182,16 +234,43 @@ impl Snapshot {
         }
         Some(Snapshot {
             header,
-            buf,
+            buf: Arc::new(buf),
             sections,
         })
     }
 
     pub fn section(&self, kind: u32) -> Option<&[u8]> {
+        self.section_range(kind).map(|r| &self.buf[r])
+    }
+
+    fn section_range(&self, kind: u32) -> Option<Range<usize>> {
         self.sections
             .iter()
             .find(|(k, _)| *k == kind)
-            .map(|(_, r)| &self.buf[r.clone()])
+            .map(|(_, r)| r.clone())
+    }
+
+    /// A section as a range of bytes an index can keep using after load.
+    pub fn section_at(&self, kind: u32) -> Option<(Arc<Bytes>, Range<usize>)> {
+        self.section_range(kind).map(|r| (self.buf.clone(), r))
+    }
+
+    /// The header of `dir/file`, reading only its first and last bytes.
+    pub fn header_only(dir: &Path, file: &str) -> Option<Header> {
+        let mut f = File::open(dir.join(file)).ok()?;
+        let n = f.metadata().ok()?.len();
+        if n < (HEADER_LEN + 16) as u64 {
+            return None;
+        }
+        let mut head = [0u8; HEADER_LEN];
+        f.read_exact(&mut head).ok()?;
+        let mut tail = [0u8; 16];
+        f.seek(SeekFrom::Start(n - 16)).ok()?;
+        f.read_exact(&mut tail).ok()?;
+        if tail[..8] != TRAILER || u64_at(&tail, 8) != n {
+            return None;
+        }
+        Header::from_bytes(&head).map(|(h, _)| h)
     }
 }
 
@@ -228,14 +307,22 @@ pub fn remove_stale_tmp(dir: &Path) {
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|t| t < cutoff);
-        if stale && e.file_name().to_string_lossy().starts_with(TMP_PREFIX) {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let tmp = [GRAPH, TEXT]
+            .iter()
+            .any(|f| name.strip_prefix(f).is_some_and(|r| r.starts_with(".tmp-")));
+        if stale && tmp {
             let _ = fs::remove_file(e.path());
         }
     }
 }
 
+/// Delete both snapshots.
 pub fn remove(dir: &Path) {
-    let _ = fs::remove_file(dir.join(FILE));
+    for file in [GRAPH, TEXT] {
+        let _ = fs::remove_file(dir.join(file));
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +348,36 @@ mod tests {
     }
 
     #[test]
+    fn mapped_and_copied_reads_agree() {
+        let tmp = TempDir::new().unwrap();
+        let slots = le_bytes_u32(&[5, 6, u32::MAX]);
+        write(
+            tmp.path(),
+            GRAPH,
+            &header(),
+            &[(SectionKind::Slots as u32, &slots[..])],
+        )
+        .unwrap();
+        let (a, b) = (
+            Snapshot::read_with(tmp.path(), GRAPH, true).unwrap(),
+            Snapshot::read_with(tmp.path(), GRAPH, false).unwrap(),
+        );
+        assert_eq!(a.header, b.header);
+        assert_eq!(a.section(1), b.section(1));
+        let (bytes, r) = a.section_at(1).unwrap();
+        assert_eq!(&bytes[r], &slots[..]);
+        assert_eq!(Snapshot::header_only(tmp.path(), GRAPH), Some(header()));
+        let path = tmp.path().join(GRAPH);
+        let mut raw = fs::read(&path).unwrap();
+        let n = raw.len();
+        raw[n - 1] ^= 1;
+        fs::write(&path, raw).unwrap();
+        assert_eq!(Snapshot::header_only(tmp.path(), GRAPH), None);
+        assert!(Snapshot::read_with(tmp.path(), GRAPH, true).is_none());
+        assert_eq!(Snapshot::header_only(tmp.path(), TEXT), None);
+    }
+
+    #[test]
     fn round_trip() {
         let tmp = TempDir::new().unwrap();
         let slots = le_bytes_u32(&[5, 6, u32::MAX]);
@@ -270,9 +387,9 @@ mod tests {
             (SectionKind::Levels as u32, &[0u8, 1, 0][..]),
             (SectionKind::Norms as u32, &norms[..]),
         ];
-        write(tmp.path(), &header(), &sections).unwrap();
+        write(tmp.path(), GRAPH, &header(), &sections).unwrap();
 
-        let s = Snapshot::read(tmp.path()).unwrap();
+        let s = Snapshot::read(tmp.path(), GRAPH).unwrap();
         assert_eq!(s.header, header());
         assert_eq!(
             u32s(s.section(SectionKind::Slots as u32).unwrap()),
@@ -304,11 +421,12 @@ mod tests {
         let free = le_bytes_u32(&[2]);
         write(
             tmp.path(),
+            GRAPH,
             &header(),
             &[(99, &b"future"[..]), (SectionKind::Free as u32, &free[..])],
         )
         .unwrap();
-        let s = Snapshot::read(tmp.path()).unwrap();
+        let s = Snapshot::read(tmp.path(), GRAPH).unwrap();
         assert_eq!(s.section(99), Some(&b"future"[..]));
         assert_eq!(
             u32s(s.section(SectionKind::Free as u32).unwrap()),
@@ -322,6 +440,7 @@ mod tests {
         let path = tmp.path().join("index.vxs");
         write(
             tmp.path(),
+            GRAPH,
             &header(),
             &[(SectionKind::Levels as u32, &[0u8, 1, 0][..])],
         )
@@ -332,7 +451,7 @@ mod tests {
             let mut b = good.clone();
             f(&mut b);
             std::fs::write(&path, &b).unwrap();
-            Snapshot::read(tmp.path())
+            Snapshot::read(tmp.path(), GRAPH)
         };
         assert!(damaged(&|_| {}).is_some(), "the undamaged file reads");
         assert!(
@@ -378,19 +497,19 @@ mod tests {
     #[test]
     fn atomic_replace() {
         let tmp = TempDir::new().unwrap();
-        write(tmp.path(), &header(), &[]).unwrap();
+        write(tmp.path(), GRAPH, &header(), &[]).unwrap();
         let h2 = Header {
             node_count: 9,
             ..header()
         };
-        write(tmp.path(), &h2, &[]).unwrap();
+        write(tmp.path(), GRAPH, &h2, &[]).unwrap();
         let names: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["index.vxs"]);
-        assert_eq!(Snapshot::read(tmp.path()).unwrap().header, h2);
+        assert_eq!(Snapshot::read(tmp.path(), GRAPH).unwrap().header, h2);
         remove(tmp.path());
-        assert!(Snapshot::read(tmp.path()).is_none());
+        assert!(Snapshot::read(tmp.path(), GRAPH).is_none());
     }
 }

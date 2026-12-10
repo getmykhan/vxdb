@@ -1,18 +1,23 @@
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 
+use memmap2::MmapMut;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::distance::{int8, Metric};
 use crate::error::{VexError, VexResult};
+use crate::storage::codes::HEADER as CODES_HEADER;
+use crate::storage::mmap::HEADER_SIZE;
 use crate::storage::persistent::ReadInto;
 use crate::storage::snapshot::{f32s, le_bytes_f32, le_bytes_u32, u32s, SectionKind, Snapshot};
 use crate::types::{Metadata, SearchResult, VectorData};
 
-use super::{Sections, SnapshotMeta, VectorIndex};
+use super::ids::{IdMap, Ids};
+use super::rows::Rows;
+use super::{FetchMeta, LazyMeta, Sections, SnapshotMeta, VectorIndex};
 
 #[derive(Clone, Copy)]
 struct Candidate {
@@ -133,6 +138,11 @@ impl Default for HnswConfig {
 
 impl HnswConfig {
     // ponytail: l2 and dot product stay on the full vectors until measured.
+    /// Whether an index under this config keeps 1-byte copies.
+    pub(crate) fn copies_for(&self, dimension: usize, metric: Metric) -> bool {
+        self.keep_copies(dimension, metric)
+    }
+
     fn keep_copies(&self, dimension: usize, metric: Metric) -> bool {
         self.copies && metric == Metric::Cosine && dimension <= int8::MAX_DIM
     }
@@ -149,12 +159,14 @@ impl HnswConfig {
     }
 }
 
-/// Ask the CPU to start loading every cache line (64 B) of `v`. A hint only:
-/// no effect on results, and a no-op on targets without a prefetch instruction.
+/// Ask the CPU to start loading every cache line (64 B) `v` touches, the
+/// last one too when `v` doesn't start on a line. A hint only: no effect on
+/// results, and a no-op on targets without a prefetch instruction.
 #[inline(always)]
 fn prefetch<T>(v: &[T]) {
-    for line in v.chunks(64 / size_of::<T>()) {
-        let p = line.as_ptr();
+    let start = v.as_ptr() as usize;
+    for at in (start & !63..start + size_of_val(v)).step_by(64) {
+        let p = at as *const u8;
         #[cfg(target_arch = "aarch64")]
         // SAFETY: PRFM is a hint; it never faults, even on a bad address.
         unsafe {
@@ -172,30 +184,9 @@ fn prefetch<T>(v: &[T]) {
 
 const LEVEL_SEED: u64 = 0x7678_6462; // "vxdb"
 
-/// Vectors live in blocks of `VEC_BLOCK`, so growing the index copies at most
-/// one block, never every stored vector (Windows realloc copies; glibc and
-/// macOS remap). Tests use small blocks to cross block edges cheaply.
-const VEC_BLOCK_BITS: u32 = if cfg!(test) { 6 } else { 14 };
-const VEC_BLOCK: usize = 1 << VEC_BLOCK_BITS;
-
-/// Node `idx`'s `d` values in `blocks`.
-#[inline]
-fn row<T>(blocks: &[Vec<T>], idx: u32, d: usize) -> &[T] {
-    let i = idx as usize;
-    &blocks[i >> VEC_BLOCK_BITS][(i & (VEC_BLOCK - 1)) * d..][..d]
-}
-
-fn row_mut<T>(blocks: &mut [Vec<T>], idx: u32, d: usize) -> &mut [T] {
-    let i = idx as usize;
-    &mut blocks[i >> VEC_BLOCK_BITS][(i & (VEC_BLOCK - 1)) * d..][..d]
-}
-
-fn push_row<T: Copy>(blocks: &mut Vec<Vec<T>>, v: &[T]) {
-    match blocks.last_mut() {
-        Some(b) if b.len() < VEC_BLOCK * v.len() => b.extend_from_slice(v),
-        _ => blocks.push(v.to_vec()),
-    }
-}
+/// Nodes a copying load reads per task, so blocks spread over threads. Tests
+/// use small blocks to cross block edges cheaply.
+const VEC_BLOCK: usize = if cfg!(test) { 64 } else { 1 << 14 };
 
 /// A vector to compare with the stored ones: its floats and, when the index
 /// keeps copies, its own 1-byte copy (empty otherwise).
@@ -213,17 +204,18 @@ pub struct HnswIndex {
     config: HnswConfig,
     // One entry per node, indexed by node number. Flat arrays instead of a
     // struct per node, so a graph saves and loads as a few large copies.
-    /// Node `i`'s vector is in block `i / VEC_BLOCK` at row `i % VEC_BLOCK`.
-    vectors: Vec<Vec<f32>>,
+    /// Node `i`'s vector: row `i`, which never moves once placed.
+    vectors: Rows<f32>,
     /// `metric.norm_factor` of each vector, so a comparison is one dot product.
     norms: Vec<f32>,
-    /// 1-byte copy of each vector, in blocks like `vectors`, and its scale
+    /// 1-byte copy of each vector, in rows like `vectors`, and its scale
     /// (see `int8`). Both stay empty unless `config.copies`. Never saved: open
     /// derives them from the vectors.
-    codes: Vec<Vec<i8>>,
+    codes: Rows<i8>,
     scales: Vec<f32>,
-    ids: Vec<String>,
-    metadata: Vec<Metadata>,
+    ids: Ids,
+    /// Set at insert; after a snapshot load, on first use (see `search_with`).
+    metadata: LazyMeta,
     /// Top layer of each node.
     levels: Vec<u8>,
     /// Soft-deleted by `delete`: stays in the graph for routing until an insert
@@ -239,7 +231,8 @@ pub struct HnswIndex {
     /// Block in `upper` holding each node's layer 1 (its higher layers
     /// follow); `u32::MAX` when the node has no layer above 0.
     upper_at: Vec<u32>,
-    id_to_idx: HashMap<String, u32>,
+    /// Live ids to nodes; deleted ids drop out.
+    id_to_idx: IdMap,
     entry_point: Option<u32>,
     max_layer: usize,
     /// Nodes marked deleted. While 0, search never reads the flag.
@@ -258,6 +251,21 @@ pub struct HnswIndex {
     /// Their stale in-links wear the graph down.
     moved_since_build: u64,
 }
+
+/// Where a snapshot load finds each node's vector.
+pub enum Source<'a> {
+    /// Copied out through a reader (Windows, and big-endian machines).
+    Read(&'a ReadInto<'a>),
+    /// Private (copy-on-write) mappings of `vectors.vex` and `codes.vxc`,
+    /// with the rows the latter held when mapped.
+    Map {
+        vectors: MmapMut,
+        codes: Option<(MmapMut, usize)>,
+    },
+}
+
+/// A loaded index's vectors, norms, copies and scales.
+type Loaded = (Rows<f32>, Vec<f32>, Rows<i8>, Vec<f32>);
 
 /// What open derives for the nodes of one block.
 struct LoadedBlock {
@@ -311,19 +319,19 @@ impl HnswIndex {
             dimension,
             metric,
             config,
-            vectors: Vec::new(),
+            vectors: Rows::new(dimension),
             norms: Vec::new(),
-            codes: Vec::new(),
+            codes: Rows::new(dimension),
             scales: Vec::new(),
-            ids: Vec::new(),
-            metadata: Vec::new(),
+            ids: Ids::new(),
+            metadata: LazyMeta::default(),
             levels: Vec::new(),
             deleted: Vec::new(),
             slots: Vec::new(),
             links0: Vec::new(),
             upper: Vec::new(),
             upper_at: Vec::new(),
-            id_to_idx: HashMap::new(),
+            id_to_idx: IdMap::new(),
             entry_point: None,
             max_layer: 0,
             deleted_count: 0,
@@ -335,16 +343,131 @@ impl HnswIndex {
         }
     }
 
-    /// An index loaded from `snap`, reading each node's vector through
-    /// `read`. `None` if anything is out of range or doesn't match
-    /// these parameters. Metadata starts empty; the caller attaches it. Takes
-    /// `snap` by value to free the file's bytes before reading the vectors.
+    /// Read each node's vector into owned rows, deriving its norm (unless
+    /// saved) and its copy while it is in cache. Threads take a block each.
+    pub(crate) fn read_vectors(
+        dimension: usize,
+        metric: Metric,
+        copies: bool,
+        slots: &[u32],
+        saved_norms: Option<Vec<f32>>,
+        read: &ReadInto,
+    ) -> Option<Loaded> {
+        let n = slots.len();
+        let loaded = load_blocks(n.div_ceil(VEC_BLOCK), |b| {
+            let at = b * VEC_BLOCK..n.min((b + 1) * VEC_BLOCK);
+            let coded = if copies { at.len() } else { 0 };
+            let mut block = LoadedBlock {
+                vectors: Vec::with_capacity(at.len() * dimension),
+                norms: Vec::with_capacity(at.len()),
+                codes: vec![0; coded * dimension],
+                scales: Vec::with_capacity(coded),
+            };
+            for (i, node) in at.enumerate() {
+                let start = i * dimension;
+                read(slots[node], &mut block.vectors)?;
+                if block.vectors.len() != start + dimension {
+                    return None;
+                }
+                let v = &block.vectors[start..];
+                let norm = match &saved_norms {
+                    Some(norms) => norms[node],
+                    None => metric.norm_factor(v),
+                };
+                block.norms.push(norm);
+                if copies {
+                    let code = &mut block.codes[start..start + dimension];
+                    block.scales.push(int8::encode(v, norm, code));
+                }
+            }
+            Some(block)
+        });
+        let (mut vectors, mut norms) = (Rows::new(dimension), Vec::with_capacity(n));
+        let (mut codes, mut scales) = (Rows::new(dimension), Vec::new());
+        for block in loaded {
+            let block = block?;
+            vectors.push_chunk(block.vectors);
+            norms.extend(block.norms);
+            if copies {
+                codes.push_chunk(block.codes);
+                scales.extend(block.scales);
+            }
+        }
+        Some((vectors, norms, codes, scales))
+    }
+
+    /// Point each node's row at its slot in a private mapping of
+    /// `vectors.vex`. `None` if a slot is past the file's count.
+    pub(crate) fn map_vectors(
+        dimension: usize,
+        metric: Metric,
+        slots: &[u32],
+        saved_norms: Option<Vec<f32>>,
+        map: MmapMut,
+    ) -> Option<(Rows<f32>, Vec<f32>)> {
+        let count = u32::from_le_bytes(map.get(8..12)?.try_into().ok()?) as usize;
+        let row = dimension.checked_mul(4)?;
+        let mut vectors = Rows::with_map(dimension, map);
+        for &slot in slots {
+            let at = (slot as usize).checked_mul(row)?.checked_add(HEADER_SIZE)?;
+            if slot as usize >= count || !vectors.push_mapped(at) {
+                return None;
+            }
+        }
+        // ponytail: one thread; only snapshots from before 0.6.8 lack norms.
+        let norms = saved_norms.unwrap_or_else(|| {
+            (0..slots.len() as u32)
+                .map(|i| metric.norm_factor(vectors.get(i)))
+                .collect()
+        });
+        Some((vectors, norms))
+    }
+
+    /// Point each node's copy at its slot's row in a private mapping of
+    /// `codes.vxc` (with the rows it holds), and take the scales the snapshot
+    /// saved. Nodes past the mapped rows, or all of them without a mapping or
+    /// saved scales, get copies encoded here.
+    fn map_codes(
+        dimension: usize,
+        vectors: &Rows<f32>,
+        norms: &[f32],
+        slots: &[u32],
+        saved_scales: Option<Vec<f32>>,
+        map: Option<(MmapMut, usize)>,
+    ) -> (Rows<i8>, Vec<f32>) {
+        let (mut codes, rows, saved_scales) = match (map, saved_scales) {
+            (Some((map, rows)), Some(scales)) => (Rows::with_map(dimension, map), rows, scales),
+            _ => (Rows::new(dimension), 0, Vec::new()),
+        };
+        let mut scales = Vec::with_capacity(slots.len());
+        let mut code = vec![0i8; dimension];
+        // ponytail: one thread; many encodes here happen once, on the first
+        // open after an upgrade, until close saves the copies.
+        for (node, &slot) in slots.iter().enumerate() {
+            let slot = slot as usize;
+            if slot < rows && codes.push_mapped(CODES_HEADER + slot * dimension) {
+                scales.push(saved_scales[node]);
+            } else {
+                scales.push(int8::encode(
+                    vectors.get(node as u32),
+                    norms[node],
+                    &mut code,
+                ));
+                codes.push(&code);
+            }
+        }
+        (codes, scales)
+    }
+
+    /// An index loaded from `snap`, each node's vector from `src`. `None` if
+    /// anything is out of range or doesn't match these parameters. Metadata
+    /// starts unloaded (see `search_with`).
     pub fn from_snapshot(
         dimension: usize,
         metric: Metric,
         mut config: HnswConfig,
         snap: Snapshot,
-        read: &ReadInto,
+        src: Source<'_>,
     ) -> Option<HnswIndex> {
         let h = &snap.header;
         let (m, m0) = (config.m, config.m_max0);
@@ -421,78 +544,46 @@ impl HnswIndex {
             return None;
         }
 
-        let raw = sec(SectionKind::Ids)?;
-        if raw.len() < (n + 1) * 8 {
-            return None;
-        }
-        let (offsets, text) = raw.split_at((n + 1) * 8);
-        let offsets: Vec<u64> = offsets
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .collect();
-        let mut ids = Vec::with_capacity(n);
-        let mut id_to_idx = HashMap::with_capacity(n - deleted_count);
-        for (i, r) in offsets.windows(2).enumerate() {
-            let (a, b) = (usize::try_from(r[0]).ok()?, usize::try_from(r[1]).ok()?);
-            let id = std::str::from_utf8(text.get(a..b)?).ok()?.to_owned();
-            if !deleted[i] && id_to_idx.insert(id.clone(), i as u32).is_some() {
-                return None;
+        // Ids and the table stay in the file's bytes: no String or hash entry
+        // per id. A snapshot from before the table gets a map built here.
+        let (bytes, r) = snap.section_at(SectionKind::Ids as u32)?;
+        let ids = Ids::from_section(bytes, r, n)?;
+        let id_to_idx = match snap.section_at(SectionKind::IdTable as u32) {
+            Some((bytes, r)) => IdMap::from_table(bytes, r)?,
+            None => {
+                let mut map = IdMap::new();
+                for i in (0..n as u32).filter(|&i| !deleted[i as usize]) {
+                    map.insert(ids.get(i).to_string(), i);
+                }
+                map
             }
-            ids.push(id);
-        }
-
-        let saved_norms = match sec(SectionKind::Norms) {
-            Some(b) => Some(f32s(b).filter(|v| v.len() == n)?),
-            None => None,
         };
+
+        let saved = |k: SectionKind| match sec(k) {
+            Some(b) => f32s(b).filter(|v| v.len() == n).map(Some),
+            None => Some(None),
+        };
+        let saved_norms = saved(SectionKind::Norms)?;
+        let saved_scales = saved(SectionKind::Scales)?;
         let (levels_drawn, moved_since_build) = (h.levels_drawn, h.moved_since_build);
-        // Free the file's bytes before the vectors, the largest allocation.
         drop(snap);
         config.copies = config.keep_copies(dimension, metric);
-        // One pass per block: read a vector into place, then derive its norm
-        // and its copy while it is in cache.
-        let loaded = load_blocks(n.div_ceil(VEC_BLOCK), |b| {
-            let at = b * VEC_BLOCK..n.min((b + 1) * VEC_BLOCK);
-            let coded = if config.copies { at.len() } else { 0 };
-            let mut block = LoadedBlock {
-                vectors: Vec::with_capacity(at.len() * dimension),
-                norms: Vec::with_capacity(at.len()),
-                codes: vec![0; coded * dimension],
-                scales: Vec::with_capacity(coded),
-            };
-            for (i, node) in at.enumerate() {
-                let start = i * dimension;
-                read(slots[node], &mut block.vectors)?;
-                if block.vectors.len() != start + dimension {
-                    return None;
-                }
-                let v = &block.vectors[start..];
-                let norm = match &saved_norms {
-                    Some(norms) => norms[node],
-                    None => metric.norm_factor(v),
+        let (vectors, norms, codes, scales) = match src {
+            Source::Read(read) => {
+                Self::read_vectors(dimension, metric, config.copies, &slots, saved_norms, read)?
+            }
+            Source::Map { vectors, codes } => {
+                let (vectors, norms) =
+                    Self::map_vectors(dimension, metric, &slots, saved_norms, vectors)?;
+                let (codes, scales) = match config.copies {
+                    true => {
+                        Self::map_codes(dimension, &vectors, &norms, &slots, saved_scales, codes)
+                    }
+                    false => (Rows::new(dimension), Vec::new()),
                 };
-                block.norms.push(norm);
-                if config.copies {
-                    let code = &mut block.codes[start..start + dimension];
-                    block.scales.push(int8::encode(v, norm, code));
-                }
+                (vectors, norms, codes, scales)
             }
-            Some(block)
-        });
-        let (mut vectors, mut norms) = (Vec::with_capacity(loaded.len()), Vec::with_capacity(n));
-        let (mut codes, mut scales) = (Vec::new(), Vec::new());
-        for block in loaded {
-            let block = block?;
-            vectors.push(block.vectors);
-            norms.extend(block.norms);
-            if config.copies {
-                codes.push(block.codes);
-                scales.extend(block.scales);
-            }
-        }
-
+        };
         // Continue the level sequence where the saved index left it, so a
         // loaded index draws the levels the original would have.
         let mut level_rng = StdRng::seed_from_u64(LEVEL_SEED);
@@ -509,7 +600,8 @@ impl HnswIndex {
             codes,
             scales,
             ids,
-            metadata: vec![Metadata::new(); n],
+            // Deleted nodes never come back from a search: nothing to load.
+            metadata: LazyMeta::unloaded(n, |i| deleted[i]),
             levels,
             deleted,
             slots,
@@ -530,18 +622,26 @@ impl HnswIndex {
 
     /// Node `idx` and its slot, if that node is live and holds `id`.
     pub fn node_if(&self, idx: u32, id: &str) -> Option<(u32, u32)> {
-        let i = idx as usize;
-        let found = self.ids.get(i).is_some_and(|x| x == id) && !self.deleted[i];
-        found.then(|| (idx, self.slots[i]))
+        self.holds(idx, id).then(|| (idx, self.slots[idx as usize]))
+    }
+
+    /// Whether node `idx` exists, is live and holds `id`.
+    fn holds(&self, idx: u32, id: &str) -> bool {
+        (idx as usize) < self.ids.len() && !self.deleted[idx as usize] && self.ids.get(idx) == id
+    }
+
+    /// The live node holding `id`.
+    fn node(&self, id: &str) -> Option<u32> {
+        self.id_to_idx.get(id, |n| self.holds(n, id))
     }
 
     /// Node and `vectors.vex` slot of a live id.
     pub fn node_of(&self, id: &str) -> Option<(u32, u32)> {
-        self.id_to_idx.get(id).map(|&i| (i, self.slots[i as usize]))
+        self.node(id).map(|i| (i, self.slots[i as usize]))
     }
 
     pub fn set_metadata(&mut self, idx: u32, metadata: Metadata) {
-        self.metadata[idx as usize] = metadata;
+        self.metadata.set(idx, metadata);
     }
 
     /// Live ids in node order.
@@ -550,7 +650,7 @@ impl HnswIndex {
             .iter()
             .zip(&self.deleted)
             .filter(|(_, &d)| !d)
-            .map(|(id, _)| id.as_str())
+            .map(|(id, _)| id)
     }
 
     pub fn deleted_share(&self) -> f64 {
@@ -569,7 +669,7 @@ impl HnswIndex {
 
     #[inline]
     fn vector(&self, idx: u32) -> &[f32] {
-        row(&self.vectors, idx, self.dimension)
+        self.vectors.get(idx)
     }
 
     /// The 1-byte copy of `v` and its scale, or nothing without copies.
@@ -586,7 +686,7 @@ impl HnswIndex {
     fn probe_of(&self, idx: u32) -> Probe<'_> {
         let i = idx as usize;
         let (code, scale) = if self.config.copies {
-            (row(&self.codes, idx, self.dimension), self.scales[i])
+            (self.codes.get(idx), self.scales[i])
         } else {
             (&[][..], 0.0)
         };
@@ -651,7 +751,7 @@ impl HnswIndex {
     #[inline]
     fn dist(&self, q: &Probe, idx: u32) -> f32 {
         if self.config.copies {
-            let dot = int8::dot(q.code, row(&self.codes, idx, self.dimension));
+            let dot = int8::dot(q.code, self.codes.get(idx));
             1.0 - dot as f32 * q.scale * self.scales[idx as usize]
         } else {
             self.exact(q, idx)
@@ -662,7 +762,7 @@ impl HnswIndex {
     #[inline]
     fn prefetch_node(&self, idx: u32) {
         if self.config.copies {
-            prefetch(row(&self.codes, idx, self.dimension));
+            prefetch(self.codes.get(idx));
         } else {
             prefetch(self.vector(idx));
         }
@@ -898,10 +998,10 @@ impl HnswIndex {
         }
 
         // Upsert: an unchanged vector keeps its node and links.
-        let existing = self.id_to_idx.get(&id).copied();
+        let existing = self.node(&id);
         if let Some(idx) = existing {
             if self.vector(idx) == vector.as_slice() {
-                self.metadata[idx as usize] = metadata;
+                self.set_metadata(idx, metadata);
                 return Ok(idx);
             }
         }
@@ -928,16 +1028,16 @@ impl HnswIndex {
             if existing.is_some() {
                 self.moved_since_build += 1;
             }
-            row_mut(&mut self.vectors, idx, self.dimension).copy_from_slice(&vector);
+            self.vectors.get_mut(idx).copy_from_slice(&vector);
             self.norms[i] = norm;
             if self.config.copies {
-                row_mut(&mut self.codes, idx, self.dimension).copy_from_slice(&code);
+                self.codes.get_mut(idx).copy_from_slice(&code);
                 self.scales[i] = scale;
             }
-            self.metadata[i] = metadata;
+            self.set_metadata(idx, metadata);
             if self.deleted[i] {
                 self.deleted[i] = false;
-                self.ids[i] = id.clone();
+                self.ids.set(idx, id.clone());
                 self.deleted_count -= 1;
                 self.id_to_idx.insert(id, idx);
             }
@@ -956,10 +1056,10 @@ impl HnswIndex {
             })?;
         let level = self.random_level();
         let links = self.find_links(&probe, level, None);
-        push_row(&mut self.vectors, &vector);
+        self.vectors.push(&vector);
         self.norms.push(norm);
         if self.config.copies {
-            push_row(&mut self.codes, &code);
+            self.codes.push(&code);
             self.scales.push(scale);
         }
         self.ids.push(id.clone());
@@ -1005,11 +1105,12 @@ impl VectorIndex for HnswIndex {
         Ok(())
     }
 
-    fn search_ef(
+    fn search_with(
         &self,
         query: &[f32],
         top_k: usize,
         ef_search: Option<usize>,
+        fetch: Option<&FetchMeta>,
     ) -> VexResult<Vec<SearchResult>> {
         if query.len() != self.dimension {
             return Err(VexError::DimensionMismatch {
@@ -1018,7 +1119,7 @@ impl VectorIndex for HnswIndex {
             });
         }
         // No live node: nothing to return, so skip walking a graph of deleted ones.
-        if self.id_to_idx.is_empty() {
+        if self.len() == 0 {
             return Ok(Vec::new());
         }
 
@@ -1075,25 +1176,39 @@ impl VectorIndex for HnswIndex {
         }
         self.rescore(&q, &mut hits);
 
-        let results: Vec<SearchResult> = hits
-            .into_iter()
-            .take(top_k)
-            .map(|c| SearchResult {
-                id: self.ids[c.idx as usize].clone(),
+        let mut results = Vec::with_capacity(top_k.min(hits.len()));
+        let mut pending = Vec::new();
+        for c in hits.into_iter().take(top_k) {
+            let metadata = match self.metadata.get(c.idx) {
+                Some(m) => m.clone(),
+                None => {
+                    pending.push((results.len(), c.idx, self.slots[c.idx as usize]));
+                    Metadata::new()
+                }
+            };
+            results.push(SearchResult {
+                id: self.ids.get(c.idx).to_string(),
                 score: c.distance,
-                metadata: self.metadata[c.idx as usize].clone(),
+                metadata,
                 document: None,
-            })
-            .collect();
-
+            });
+        }
+        if let (false, Some(fetch)) = (pending.is_empty(), fetch) {
+            self.metadata.resolve(&mut results, &pending, fetch)?;
+        }
         Ok(results)
     }
 
     fn delete(&mut self, id: &str) -> VexResult<bool> {
         // Soft delete: the node routes searches but is never returned, until
         // an insert reuses its slot.
-        match self.id_to_idx.remove(id) {
+        match self.node(id) {
             Some(idx) => {
+                self.id_to_idx.remove(id);
+                // A deleted node never comes back from a search.
+                if self.metadata.get(idx).is_none() {
+                    self.metadata.set(idx, Metadata::new());
+                }
                 self.deleted[idx as usize] = true;
                 self.deleted_count += 1;
                 self.free.push(idx);
@@ -1104,27 +1219,49 @@ impl VectorIndex for HnswIndex {
     }
 
     fn len(&self) -> usize {
-        self.id_to_idx.len()
+        self.ids.len() - self.deleted_count
     }
 
     fn contains(&self, id: &str) -> bool {
-        self.id_to_idx.contains_key(id)
+        self.node(id).is_some()
     }
 
     fn metadata(&self, id: &str) -> Option<&Metadata> {
-        self.id_to_idx.get(id).map(|&i| &self.metadata[i as usize])
+        self.node(id).and_then(|i| self.metadata.get(i))
+    }
+
+    fn metadata_with(
+        &self,
+        ids: &[&str],
+        fetch: Option<&FetchMeta>,
+    ) -> VexResult<Vec<Option<Metadata>>> {
+        let found: Vec<_> = ids.iter().map(|id| self.node_of(id)).collect();
+        self.metadata.lookup(ids, &found, fetch)
+    }
+
+    fn offer_metadata(&self, id: &str, slot: u32, json: &str) -> VexResult<()> {
+        match self.node_of(id) {
+            Some((i, s)) if s == slot => self.metadata.offer(i, json),
+            _ => Ok(()),
+        }
+    }
+
+    fn unloaded_metadata(&self) -> usize {
+        self.metadata.unloaded_count()
+    }
+
+    fn wear(&self) -> (f64, f64) {
+        (self.deleted_share(), self.moved_share())
+    }
+
+    fn slot_of(&self, id: &str) -> Option<u32> {
+        self.node_of(id).map(|(_, s)| s)
     }
 
     fn snapshot_sections(&self) -> Option<(SnapshotMeta, Sections)> {
         let n = self.ids.len();
-        let mut offsets = Vec::with_capacity((n + 1) * 8);
-        let mut text = Vec::new();
-        offsets.extend_from_slice(&0u64.to_le_bytes());
-        for id in &self.ids {
-            text.extend_from_slice(id.as_bytes());
-            offsets.extend_from_slice(&(text.len() as u64).to_le_bytes());
-        }
-        offsets.extend_from_slice(&text);
+        let offsets = self.ids.to_section();
+        let table = IdMap::table(&self.ids, |i| !self.deleted[i as usize]);
         let mut links_up = le_bytes_u32(&self.upper_at);
         links_up.extend_from_slice(&le_bytes_u32(&self.upper));
         let meta = SnapshotMeta {
@@ -1132,26 +1269,29 @@ impl VectorIndex for HnswIndex {
             levels_drawn: self.levels_drawn,
             moved_since_build: self.moved_since_build,
         };
-        Some((
-            meta,
-            vec![
-                (SectionKind::Slots as u32, le_bytes_u32(&self.slots)),
-                (SectionKind::Ids as u32, offsets),
-                (SectionKind::Levels as u32, self.levels.clone()),
-                (
-                    SectionKind::Deleted as u32,
-                    self.deleted.iter().map(|&d| d as u8).collect(),
-                ),
-                (SectionKind::Free as u32, le_bytes_u32(&self.free)),
-                (
-                    SectionKind::Graph as u32,
-                    le_bytes_u32(&[self.entry_point.unwrap_or(u32::MAX), self.max_layer as u32]),
-                ),
-                (SectionKind::Links0 as u32, le_bytes_u32(&self.links0)),
-                (SectionKind::LinksUp as u32, links_up),
-                (SectionKind::Norms as u32, le_bytes_f32(&self.norms)),
-            ],
-        ))
+        let mut sections = vec![
+            (SectionKind::Slots as u32, le_bytes_u32(&self.slots)),
+            (SectionKind::Ids as u32, offsets),
+            (SectionKind::Levels as u32, self.levels.clone()),
+            (
+                SectionKind::Deleted as u32,
+                self.deleted.iter().map(|&d| d as u8).collect(),
+            ),
+            (SectionKind::Free as u32, le_bytes_u32(&self.free)),
+            (
+                SectionKind::Graph as u32,
+                le_bytes_u32(&[self.entry_point.unwrap_or(u32::MAX), self.max_layer as u32]),
+            ),
+            (SectionKind::Links0 as u32, le_bytes_u32(&self.links0)),
+            (SectionKind::LinksUp as u32, links_up),
+            (SectionKind::Norms as u32, le_bytes_f32(&self.norms)),
+            (SectionKind::IdTable as u32, table),
+        ];
+        // The copies' bytes go to codes.vxc by slot; only their scales here.
+        if self.config.copies {
+            sections.push((SectionKind::Scales as u32, le_bytes_f32(&self.scales)));
+        }
+        Some((meta, sections))
     }
 }
 
@@ -1159,8 +1299,12 @@ impl VectorIndex for HnswIndex {
 mod tests {
     use super::*;
     use crate::index::flat::FlatIndex;
+    use crate::index::testing::{counting_fetch, meta_for};
+    use crate::storage::codes::{CodesFile, CODES};
+    use crate::storage::mmap::MmapVectorStorage;
     use crate::storage::snapshot;
     use std::collections::{HashMap, HashSet};
+    use std::path::Path;
 
     fn make_hnsw(dim: usize) -> HnswIndex {
         HnswIndex::new(dim, Metric::Cosine, HnswConfig::new(16, 200, 50))
@@ -1664,15 +1808,7 @@ mod tests {
         let (m, m0) = (h.config.m, h.config.m_max0);
         let n = h.ids.len();
         assert_eq!(n, 2000);
-        assert_eq!(
-            (
-                h.vectors.iter().map(Vec::len).sum::<usize>(),
-                h.norms.len(),
-                h.levels.len()
-            ),
-            (n * dim, n, n)
-        );
-        assert_eq!(h.vectors.len(), n.div_ceil(VEC_BLOCK));
+        assert_eq!((h.vectors.len(), h.norms.len(), h.levels.len()), (n, n, n));
         assert_eq!(
             (h.links0.len(), h.upper_at.len(), h.deleted.len()),
             (n * (1 + m0), n, n)
@@ -1727,7 +1863,7 @@ mod tests {
     fn test_insert_slot_tracks_the_latest_slot() {
         // slots[node] is the vectors.vex slot its current vector came from.
         let mut h = make_hnsw(2);
-        let slot_of = |h: &HnswIndex, id: &str| h.slots[h.id_to_idx[id] as usize];
+        let slot_of = |h: &HnswIndex, id: &str| h.slots[h.node(id).unwrap() as usize];
         h.insert_slot("a".into(), vec![1.0, 0.0], HashMap::new(), 0)
             .unwrap();
         h.insert_slot("b".into(), vec![0.0, 1.0], HashMap::new(), 1)
@@ -1738,13 +1874,13 @@ mod tests {
         h.insert_slot("a".into(), vec![1.0, 1.0], HashMap::new(), 3)
             .unwrap();
         assert_eq!(slot_of(&h, "a"), 3, "moved node");
-        let b = h.id_to_idx["b"] as usize;
+        let b = h.node("b").unwrap() as usize;
         h.delete("b").unwrap();
         assert_eq!(h.slots[b], 1, "a deleted node keeps its last slot");
         h.insert_slot("c".into(), vec![0.5, 0.5], HashMap::new(), 4)
             .unwrap();
         assert_eq!(
-            (h.id_to_idx["c"] as usize, slot_of(&h, "c")),
+            (h.node("c").unwrap() as usize, slot_of(&h, "c")),
             (b, 4),
             "c reuses b's node"
         );
@@ -1770,6 +1906,56 @@ mod tests {
         patch: impl Fn(&mut [(u32, Vec<u8>)]),
     ) -> Option<HnswIndex> {
         let tmp = tempfile::TempDir::new().unwrap();
+        let snap = snap_of(h, tmp.path(), patch);
+        let config = HnswConfig {
+            copies,
+            ..Default::default()
+        };
+        let read: &ReadInto = &|s, out| {
+            out.extend_from_slice(store.get(s as usize)?);
+            Some(())
+        };
+        HnswIndex::from_snapshot(h.dimension, h.metric, config, snap, Source::Read(read))
+    }
+
+    /// `store` as a real `vectors.vex` in `dir`, and the copies of its first
+    /// `coded` slots as `codes.vxc`.
+    fn write_store(dir: &Path, dim: usize, store: &[Vec<f32>], coded: usize) {
+        let mut vex = MmapVectorStorage::create(&dir.join("vectors.vex"), dim).unwrap();
+        vex.append_batch(store).unwrap();
+        let codes = CodesFile::open_or_create(dir, dim, [0; 16]).unwrap();
+        codes.catch_up(&vex.map().unwrap(), coded).unwrap();
+    }
+
+    /// `h` saved to `dir`, loaded through mappings of the files `write_store`
+    /// left there.
+    fn reload_mapped(
+        h: &HnswIndex,
+        dir: &Path,
+        copies: bool,
+        patch: impl Fn(&mut [(u32, Vec<u8>)]),
+    ) -> Option<HnswIndex> {
+        let snap = snap_of(h, dir, patch);
+        let vex = MmapVectorStorage::open(&dir.join("vectors.vex")).unwrap();
+        let codes = CodesFile::open_or_create(dir, h.dimension, [0; 16]).unwrap();
+        let config = HnswConfig {
+            copies,
+            ..Default::default()
+        };
+        let src = Source::Map {
+            vectors: vex.map_private().unwrap(),
+            codes: Some((codes.map_private().unwrap(), codes.count().unwrap())),
+        };
+        HnswIndex::from_snapshot(h.dimension, h.metric, config, snap, src)
+    }
+
+    /// `h`'s snapshot, written to `dir` and read back; `patch` edits the
+    /// sections first.
+    fn snap_of(
+        h: &HnswIndex,
+        dir: &Path,
+        patch: impl Fn(&mut [(u32, Vec<u8>)]),
+    ) -> snapshot::Snapshot {
         let (meta, mut sections) = h.snapshot_sections().unwrap();
         patch(&mut sections);
         let header = snapshot::Header {
@@ -1783,20 +1969,8 @@ mod tests {
             ..Default::default()
         };
         let refs: Vec<(u32, &[u8])> = sections.iter().map(|(k, b)| (*k, &b[..])).collect();
-        snapshot::write(tmp.path(), &header, &refs).unwrap();
-        let snap = snapshot::Snapshot::read(tmp.path()).unwrap();
-        let config = HnswConfig {
-            copies,
-            ..Default::default()
-        };
-        HnswIndex::from_snapshot(h.dimension, h.metric, config, snap, &|s, out| {
-            out.extend_from_slice(store.get(s as usize)?);
-            Some(())
-        })
-    }
-
-    fn meta_for(id: &str) -> Metadata {
-        HashMap::from([("id".to_string(), serde_json::json!(id))])
+        snapshot::write(dir, snapshot::GRAPH, &header, &refs).unwrap();
+        snapshot::Snapshot::read(dir, snapshot::GRAPH).unwrap()
     }
 
     /// Insert into each of `hs` at one new `store` slot.
@@ -1806,6 +1980,139 @@ mod tests {
             h.insert_slot(id.into(), v.clone(), meta_for(id), store.len() as u32 - 1)
                 .unwrap();
         }
+    }
+
+    /// An index of `n` nodes with metadata, and its reload, which has none yet.
+    fn lazy_pair(n: usize) -> (HnswIndex, HnswIndex, Vec<Vec<f32>>) {
+        let dim = 8;
+        let mut rng = StdRng::seed_from_u64(9);
+        let mut store = Vec::new();
+        let mut h = HnswIndex::new(dim, Metric::Cosine, HnswConfig::default());
+        for i in 0..n {
+            let v: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            put_all(&mut [&mut h], &mut store, &format!("v{i}"), v);
+        }
+        let l = reload(&h, &store, |_| {}).unwrap();
+        (h, l, store)
+    }
+
+    #[test]
+    fn unloaded_metadata_is_fetched_once() {
+        let (_, l, store) = lazy_pair(200);
+        assert_eq!(l.unloaded_metadata(), 200);
+        let calls = AtomicUsize::new(0);
+        let fetch = counting_fetch(&calls, "");
+        let q = &store[17];
+        let hits = l.search_with(q, 10, None, Some(&fetch)).unwrap();
+        assert_eq!(hits.len(), 10);
+        assert_eq!(hits[0].id, "v17");
+        assert!(hits.iter().all(|r| r.metadata == meta_for(&r.id)));
+        assert_eq!((calls.load(Relaxed), l.unloaded_metadata()), (1, 190));
+        let again = l.search_with(q, 10, None, Some(&fetch)).unwrap();
+        assert_eq!(calls.load(Relaxed), 1, "loaded cells need no fetch");
+        assert!(again.iter().all(|r| r.metadata == meta_for(&r.id)));
+        assert_eq!(l.metadata("v17"), Some(&meta_for("v17")));
+        let far = (0..200)
+            .map(|i| format!("v{i}"))
+            .find(|id| hits.iter().all(|r| &r.id != id))
+            .unwrap();
+        assert_eq!(l.metadata(&far), None, "not loaded yet");
+    }
+
+    #[test]
+    fn gone_rows_drop_from_results() {
+        let (_, l, store) = lazy_pair(200);
+        let calls = AtomicUsize::new(0);
+        let fetch = counting_fetch(&calls, "v17");
+        let hits = l.search_with(&store[17], 10, None, Some(&fetch)).unwrap();
+        assert_eq!(hits.len(), 9);
+        assert!(hits.iter().all(|r| r.id != "v17"));
+        let got = l
+            .metadata_with(&["v1", "nope", "v17", "v2"], Some(&fetch))
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![Some(meta_for("v1")), None, None, Some(meta_for("v2"))]
+        );
+    }
+
+    #[test]
+    fn concurrent_resolve_sets_each_cell_once() {
+        let (_, l, store) = lazy_pair(200);
+        let calls = AtomicUsize::new(0);
+        let fetch = counting_fetch(&calls, "");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let hits = l.search_with(&store[3], 10, None, Some(&fetch)).unwrap();
+                    assert!(hits.iter().all(|r| r.metadata == meta_for(&r.id)));
+                });
+            }
+        });
+        assert_eq!(l.unloaded_metadata(), 190);
+    }
+
+    #[test]
+    fn offer_metadata_respects_slot() {
+        let (_, l, _) = lazy_pair(50);
+        let (_, slot) = l.node_of("v4").unwrap();
+        assert_eq!(l.slot_of("v4"), Some(slot));
+        l.offer_metadata("v4", slot + 1, r#"{"x":1}"#).unwrap();
+        assert_eq!((l.metadata("v4"), l.unloaded_metadata()), (None, 50));
+        l.offer_metadata("v4", slot, r#"{"x":1}"#).unwrap();
+        l.offer_metadata("v4", slot, r#"{"x":2}"#).unwrap();
+        let want = HashMap::from([("x".to_string(), serde_json::json!(1))]);
+        assert_eq!((l.metadata("v4"), l.unloaded_metadata()), (Some(&want), 49));
+        l.offer_metadata("absent", 0, "{}").unwrap();
+    }
+
+    #[test]
+    fn writes_after_load_count_as_loaded() {
+        let (_, mut l, mut store) = lazy_pair(50);
+        put_all(&mut [&mut l], &mut store, "v4", vec![0.5; 8]);
+        l.delete("v5").unwrap();
+        put_all(&mut [&mut l], &mut store, "new", vec![0.25; 8]);
+        assert_eq!(l.unloaded_metadata(), 48);
+        assert_eq!(l.metadata("v4"), Some(&meta_for("v4")));
+    }
+
+    #[test]
+    fn loaded_index_inserts_deletes_and_finds() {
+        let dim = 8;
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut vec_of = || {
+            (0..dim)
+                .map(|_| rng.gen_range(-1.0f32..1.0))
+                .collect::<Vec<f32>>()
+        };
+        let mut store = Vec::new();
+        let mut h = HnswIndex::new(dim, Metric::Cosine, HnswConfig::default());
+        for i in 0..300 {
+            let v = vec_of();
+            put_all(&mut [&mut h], &mut store, &format!("v{i}"), v);
+        }
+        let mut l = reload(&h, &store, |_| {}).unwrap();
+        assert!(
+            l.id_to_idx.has_table(),
+            "ids resolve through the saved table"
+        );
+        let v3 = l.node_of("v3").unwrap().0;
+        assert!(l.delete("v3").unwrap());
+        let (fresh, v7) = (vec_of(), vec_of());
+        put_all(&mut [&mut l], &mut store, "fresh", fresh.clone());
+        put_all(&mut [&mut l], &mut store, "v7", v7.clone());
+        assert_eq!(l.node_of("fresh").map(|n| n.0), Some(v3));
+        assert!(!l.contains("v3") && l.contains("fresh") && l.contains("v7"));
+        assert_eq!(l.len(), 300);
+        assert!((0..300)
+            .filter(|&i| i != 3)
+            .all(|i| l.contains(&format!("v{i}"))));
+        assert_eq!(l.search(&fresh, 1).unwrap()[0].id, "fresh");
+        assert_eq!(l.search(&v7, 1).unwrap()[0].id, "v7");
+        let again = reload(&l, &store, |_| {}).unwrap();
+        assert!(!again.contains("v3") && again.contains("fresh"));
+        assert_eq!(again.node_of("v7"), l.node_of("v7"));
+        assert_eq!(again.node_of("v0"), h.node_of("v0"));
     }
 
     #[test]
@@ -1822,24 +2129,20 @@ mod tests {
         for i in 0..VEC_BLOCK {
             put_all(&mut [&mut h], &mut store, &format!("v{i}"), vec_of());
         }
-        let first = h.vectors[0].as_ptr();
+        let first = h.vector(0).as_ptr();
         for i in VEC_BLOCK..2 * VEC_BLOCK + 7 {
             put_all(&mut [&mut h], &mut store, &format!("v{i}"), vec_of());
         }
-        assert_eq!(h.vectors.len(), 3);
-        assert_eq!(h.vectors[0].as_ptr(), first);
+        assert_eq!(h.vectors.len(), 2 * VEC_BLOCK + 7);
+        assert_eq!(h.vector(0).as_ptr(), first);
         let mut loaded = reload(&h, &store, |_| {}).unwrap();
-        assert!(loaded.vectors.iter().all(|b| b.len() == b.capacity()));
-        let firsts: Vec<_> = loaded.vectors.iter().map(|b| b.as_ptr()).collect();
+        let firsts: Vec<_> = (0..store.len() as u32)
+            .map(|i| loaded.vector(i).as_ptr())
+            .collect();
         put_all(&mut [&mut loaded], &mut store, "new", vec_of());
-        assert_eq!(
-            &loaded
-                .vectors
-                .iter()
-                .map(|b| b.as_ptr())
-                .collect::<Vec<_>>()[..2],
-            &firsts[..2]
-        );
+        for (i, &p) in firsts.iter().enumerate() {
+            assert_eq!(loaded.vector(i as u32).as_ptr(), p);
+        }
         for (i, v) in store.iter().enumerate() {
             assert_eq!(loaded.vector(i as u32), &v[..]);
         }
@@ -2024,7 +2327,7 @@ mod tests {
         assert_eq!(h.scales.len(), h.ids.len());
         for i in 0..h.ids.len() as u32 {
             let (code, scale) = h.encode(h.vector(i), h.norms[i as usize]);
-            assert_eq!(row(&h.codes, i, h.dimension), &code[..], "node {i}");
+            assert_eq!(h.codes.get(i), &code[..], "node {i}");
             assert_eq!(h.scales[i as usize], scale, "node {i}");
         }
     }
@@ -2033,7 +2336,7 @@ mod tests {
     fn assert_exact(h: &HnswIndex, q: &[f32], hits: &[SearchResult]) {
         let m = h.metric;
         for r in hits {
-            let i = h.id_to_idx[&r.id];
+            let i = h.node(&r.id).unwrap();
             let want = m.distance_cached(q, m.norm_factor(q), h.vector(i), h.norms[i as usize]);
             assert_eq!(r.score, want, "{}", r.id);
         }
@@ -2183,13 +2486,16 @@ mod tests {
                 .iter()
                 .map(|(k, _)| *k)
                 .collect();
-            assert_eq!(kinds.len(), 9, "no section for the copies: {kinds:?}");
+            // The copies save only their scales; codes.vxc holds the bytes.
+            let scales = kinds.contains(&(SectionKind::Scales as u32));
+            assert_eq!((kinds.len(), scales), (10 + saved as usize, saved));
             // Without saved norms, load derives them too.
             for drop_norms in [false, true] {
                 for loads in [false, true] {
                     let mut l = reload_as(&h, &store, loads, |s| {
                         if drop_norms {
-                            s.last_mut().unwrap().0 = 999;
+                            let norms = SectionKind::Norms as u32;
+                            s.iter_mut().find(|(k, _)| *k == norms).unwrap().0 = 999;
                         }
                     })
                     .unwrap();
@@ -2207,6 +2513,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `n` clustered nodes, then 10 replaced in place and one deleted, so node
+    /// and slot numbers differ. Returns the index and its slot store.
+    fn churned(dim: usize, n: usize, copies: bool, seed: u64) -> (HnswIndex, Vec<Vec<f32>>) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let data = clustered(&mut rng, dim, n);
+        let mut h = with_copies(dim, Metric::Cosine, 100, copies);
+        let mut store = Vec::new();
+        for (i, v) in data.iter().enumerate() {
+            put_all(&mut [&mut h], &mut store, &format!("v{i}"), v.clone());
+        }
+        for i in (0..30).step_by(3) {
+            let v = data[i + 1].iter().map(|x| -x).collect();
+            put_all(&mut [&mut h], &mut store, &format!("v{i}"), v);
+        }
+        h.delete("v1").unwrap();
+        (h, store)
+    }
+
+    fn ids_and_scores(hits: &[SearchResult]) -> Vec<(String, f32)> {
+        hits.iter().map(|r| (r.id.clone(), r.score)).collect()
+    }
+
+    #[test]
+    fn mapped_load_matches_read_load() {
+        let dim = 21;
+        let queries = clustered(&mut StdRng::seed_from_u64(36), dim, 50);
+        for on in [false, true] {
+            let (h, store) = churned(dim, 3 * VEC_BLOCK + 5, on, 35);
+            let tmp = tempfile::TempDir::new().unwrap();
+            write_store(tmp.path(), dim, &store, store.len());
+            let read = reload_as(&h, &store, on, |_| {}).unwrap();
+            let mapped = reload_mapped(&h, tmp.path(), on, |_| {}).unwrap();
+            assert_eq!(
+                (&mapped.vectors, &mapped.norms),
+                (&read.vectors, &read.norms)
+            );
+            assert_eq!((&mapped.codes, &mapped.scales), (&read.codes, &read.scales));
+            assert_eq!(mapped.codes.len(), if on { h.ids.len() } else { 0 });
+            for q in &queries {
+                let (a, b) = (read.search(q, 10).unwrap(), mapped.search(q, 10).unwrap());
+                assert_eq!(ids_and_scores(&a), ids_and_scores(&b), "copies={on}");
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_load_never_writes_files() {
+        let dim = 16;
+        let (h, store) = churned(dim, 300, true, 37);
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_store(tmp.path(), dim, &store, store.len());
+        let read = |f: &str| std::fs::read(tmp.path().join(f)).unwrap();
+        let before = [read("vectors.vex"), read(CODES)];
+        let mut l = reload_mapped(&h, tmp.path(), true, |_| {}).unwrap();
+        let next = store.len() as u32;
+        // Replace in place, delete, and reuse the deleted node.
+        l.insert_slot("v3".into(), vec![0.25; dim], meta_for("v3"), next)
+            .unwrap();
+        l.delete("v4").unwrap();
+        l.insert_slot("new".into(), vec![-0.5; dim], meta_for("new"), next + 1)
+            .unwrap();
+        assert_eq!(l.search(&[0.25; 16], 1).unwrap()[0].id, "v3");
+        assert_eq!(l.search(&[-0.5; 16], 1).unwrap()[0].id, "new");
+        assert_copies_current(&l);
+        drop(l);
+        assert!(
+            before == [read("vectors.vex"), read(CODES)],
+            "a file changed"
+        );
+    }
+
+    #[test]
+    fn missing_codes_are_encoded() {
+        let dim = 12;
+        let (h, store) = churned(dim, 200, true, 38);
+        let n = store.len();
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_store(tmp.path(), dim, &store, n);
+        // The last 3 rows sit past the count, zeroed, as a crash mid-append
+        // could leave them.
+        let path = tmp.path().join(CODES);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[8..12].copy_from_slice(&(n as u32 - 3).to_le_bytes());
+        bytes[CODES_HEADER + (n - 3) * dim..].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+        let l = reload_mapped(&h, tmp.path(), true, |_| {}).unwrap();
+        assert_copies_current(&l);
+        // A snapshot without scales (0.6.9, or saved on x86) encodes them all.
+        let scales = SectionKind::Scales as u32;
+        let old = reload_mapped(&h, tmp.path(), true, |s| {
+            s.iter_mut().find(|(k, _)| *k == scales).unwrap().0 = 999;
+        })
+        .unwrap();
+        assert_copies_current(&old);
     }
 
     #[test]
