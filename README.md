@@ -305,7 +305,7 @@ curl -X POST localhost:8080/collections/docs/query \
 
 ```bash
 docker build -t vxdb .
-docker run -p 8080:8080 vxdb    # ~145 MB Debian-based image, in-memory
+docker run -p 8080:8080 vxdb    # 115 MB Debian-based image (arm64, uncompressed), in-memory
 docker run -p 8080:8080 -v vxdb-data:/data -e VXDB_PATH=/data vxdb    # keeps data in a volume
 ```
 
@@ -366,26 +366,31 @@ results = collection.hybrid_query(
 
 ## How vxdb compares
 
-|                                  | vxdb                        | Zvec (Alibaba)              | ChromaDB                | Qdrant                    | Pinecone      | Milvus                  | Weaviate                    |
-| -------------------------------- | --------------------------- | --------------------------- | ----------------------- | ------------------------- | ------------- | ----------------------- | --------------------------- |
-| **Language**                     | Rust                        | C++ (Proxima)               | Rust (v1.0+)            | Rust                      | Proprietary   | Go/C++                  | Go                          |
-| **Embedded mode**                | **PyO3, true in-process**   | In-process                  | In-process              | Python-only local mode    | No            | Milvus Lite             | Subprocess (downloads Go binary) |
-| **Server mode**                  | **Yes**                     | No                          | Yes                     | Yes                       | Cloud only    | Yes                     | Yes                         |
-| **`pip install` just works**     | **Yes**                     | Yes                         | Yes                     | Yes (local mode)          | N/A (SaaS)    | Yes (Milvus Lite)       | Yes (Linux/macOS)           |
-| **Python dependencies**          | **None (zero)**             | numpy                       | Several                 | numpy, grpcio, etc.       | N/A           | grpcio, protobuf, etc.  | grpcio, etc.                |
-| **Wheel size**                   | **~1.5 MB**                 | ~17 MB                      | ~20 MB                  | ~50 MB                    | N/A           | ~50 MB+                 | ~100 MB+ (downloads binary) |
-| **Startup time**                 | **<10 ms**                  | <100 ms                     | <500 ms                 | ~1-3 s (server)           | N/A           | ~5-10 s (server)        | ~3-5 s (server)             |
-| **Hybrid search**                | **Built-in BM25 + RRF**    | BM25 + RRF + weighted       | RRF (dense+sparse)      | RRF, DBSF                 | Sparse+dense  | Sparse vectors          | BM25 + RRF                  |
-| **BM25 without external encoder** | **Yes (automatic)**        | Yes (native FTS)            | Yes                     | Requires sparse encoder   | No            | Requires sparse encoder | Yes                         |
-| **Sparse vectors**               | No                          | Yes                         | Yes                     | Yes                       | Yes           | Yes                     | No                          |
-| **Multi-vector queries**         | No                          | Yes                         | No                      | Yes                       | No            | No                      | No                          |
-| **Metadata filtering**           | **10 operators**            | Structured filters          | Yes                     | Yes                       | Yes           | Yes                     | Yes                         |
-| **Persistence**                  | **mmap + SQLite + WAL + HNSW graph** | Custom engine               | SQLite                  | Gridstore                 | Cloud         | RocksDB                 | LSM                         |
-| **Crash recovery**               | **WAL**                     | Yes                         | Yes (v1.0)              | Yes                       | Yes           | Yes                     | Yes                         |
-| **Quantization**                 | No (planned)                | FP16, INT8, INT4, RaBitQ    | No                      | Scalar/PQ                 | Yes           | Yes                     | PQ/BQ                       |
-| **Docker image**                 | ~145 MB                     | N/A (no server)             | ~200 MB+                | ~100 MB                   | No            | ~1 GB+                  | ~300 MB+                    |
-| **Runs offline**                 | **Yes**                     | Yes                         | Yes                     | Yes                       | No            | Yes                     | Yes                         |
-| **License**                      | **Apache 2.0**              | Apache 2.0                  | Apache 2.0              | Apache 2.0                | Proprietary   | Apache 2.0              | BSD-3                       |
+|                                        | vxdb                         | Zvec (Alibaba)               | ChromaDB                     | Qdrant                       | Pinecone                     | Milvus                       | Weaviate                     |
+| -------------------------------------- | ---------------------------- | ---------------------------- | ---------------------------- | ---------------------------- | ---------------------------- | ---------------------------- | ---------------------------- |
+| **Language**                           | Rust                         | C++ (Proxima)                | Rust core, Python client     | Rust                         | Closed source                | Go/C++; Milvus Lite 3 is Python | Go                           |
+| **Embedded mode**                      | PyO3, in-process             | In-process (alpha)           | In-process                   | Qdrant Edge, in-process (beta); client local mode is pure Python | No                           | Milvus Lite 3, pure Python, in-process | Experimental: downloads the server and runs it as a subprocess |
+| **Server mode**                        | Yes; in memory, or on disk with `--path` | No                           | Yes (single node)            | Yes                          | Managed cloud only           | Yes                          | Yes                          |
+| **`pip install` just works**           | Yes                          | Yes                          | Yes                          | Yes (Edge, client)           | Client only                  | Yes (`pymilvus` + `milvus-lite`) | Client yes; embedded on Linux and macOS only |
+| **Python dependencies** ↓              | **0**, HTTP client included  | 1 (numpy)                    | 83                           | Edge **0**, client 19        | Client 12                    | 19                           | Client 20                    |
+| **Wheel size** ↓                       | **1.5-1.8 MB**               | 11.7-20.1 MB                 | 21.7-23.5 MB                 | Edge 11.4-14.1 MB            | Client 3.0-3.6 MB            | 0.7 MB pure Python, pulls faiss-cpu and pyarrow | Client 0.7 MB; embedded downloads a 70-146 MB server |
+| **Startup, embedded** ↓                | 9.2 ms                       | 78 ms                        | 310 ms                       | Edge **9.0 ms**              | N/A                          | Lite 779 ms                  | Not measured                 |
+| **Startup, server** ↓                  | **0.11 s**                   | N/A                          | 0.13 s                       | 0.14 s                       | N/A                          | 0.90 s                       | 2.29 s                       |
+| **Hybrid search**                      | BM25 + RRF, weighted by `alpha` | BM25 + RRF or weighted       | Chroma Cloud only            | RRF, DBSF                    | Sparse-dense query; RRF client-side | RRF, weighted                | BM25 + relative-score or ranked fusion |
+| **BM25 without external encoder**      | Yes                          | Yes (native FTS)             | No (client-side BM25 function) | Yes (server-side, 1.15.2+)   | Yes (full-text search, GA 2026-09) | Yes (BM25 function, 2.5+)    | Yes                          |
+| **Sparse vectors**                     | No                           | Yes                          | Chroma Cloud only            | Yes                          | Yes                          | Yes                          | No                           |
+| **Multi-vector queries**               | No                           | Named vectors, fused         | No                           | Named vectors; MaxSim (ColBERT) | No                           | Up to 10 vector fields; MaxSim | Named vectors; MaxSim (ColBERT) |
+| **Metadata filtering**                 | 10 operators, applied after the search | SQL-like expressions         | Metadata and document filters | Nested, geo, range, full-text | 12 operators                 | Boolean expressions, JSON, arrays | Comparison, Like, geo, null, contains |
+| **Persistence**                        | mmap vectors, SQLite, WAL, saved HNSW graph and BM25 index, change log | Segments (Arrow/Parquet, RocksDB) | SQLite + HNSW files          | Gridstore + mmap             | Managed object storage       | Object storage + etcd        | LSM store + HNSW commit log  |
+| **Crash recovery**                     | WAL                          | WAL                          | WAL                          | WAL                          | Request log                  | WAL                          | WAL                          |
+| **Quantization**                       | No: float32 in memory and on disk. On ARM, HNSW cosine walks 1-byte copies, then rescores on floats | FP16, INT8, INT4, PQ, RaBitQ | No                           | Scalar, product, binary, TurboQuant | Not exposed                  | SQ8, PQ, PRQ, RaBitQ, binary | PQ, BQ, SQ, RQ               |
+| **Docker image, arm64 uncompressed** ↓ | **115 MB**, build from repo  | N/A (no server)              | 648 MB                       | 208 MB                       | None (Pinecone Local ended Oct 2026) | 1.88 GB                      | 193 MB                       |
+| **Runs offline**                       | Yes                          | Yes                          | Yes                          | Yes                          | No                           | Yes                          | Yes                          |
+| **License**                            | Apache 2.0                   | Apache 2.0                   | Apache 2.0                   | Apache 2.0                   | Proprietary                  | Apache 2.0                   | BSD-3, except enterprise features in `wl/` |
+
+Checked on December 9, 2026 against vxdb 0.6.10, Zvec 0.9.0, Chroma 1.5.9, Qdrant 1.20.3 (Edge 0.9.0, client 1.20.0), Milvus 3.0.7 (Lite 3.2.2), Weaviate 1.41.2 (client 4.25.1) and Pinecone's documentation. Dependency counts are transitive, from a fresh Python 3.12 environment. Wheel sizes run from the smallest to the largest platform wheel on PyPI.
+
+Startup times and image sizes come from Docker on the same M4 Mac mini as the benchmarks, linux/arm64. Embedded startup is a fresh Python process that imports the package, opens a store on disk and creates an empty 768-d collection, median of 15. Runs this short vary by a few milliseconds, so vxdb and Qdrant Edge tie. Server startup runs from `docker run` to the first 200 from the list-collections endpoint, median of 5, and `docker run` alone takes about 105 ms of it. Weaviate came up in 0.3 s on 2 of 5 starts and in 2.3 s on the other 3. Compressed, the images are 34 MB (vxdb), 72 MB (Qdrant), 91 MB (Weaviate), 165 MB (Chroma) and 970 MB (Milvus).
 
 ### Benchmarks
 
@@ -397,7 +402,7 @@ Each engine ran alone in a Docker container on an M4 Mac mini in December 2026. 
 | --------------------------------- | ---------- | ----------- | -------------- | -------------------- | ---------------- |
 | vxdb 0.6.10                       | **1,884**  | **204**     | **7.36**       | 143,400              | **0.012**        |
 | Qdrant Edge 0.9.0 (beta)          | 1,493      | 172         | 9.33           | 43,788               | 0.122            |
-| zvec 0.8.1                        | 1,043      | 83          | 15.97          | 40,184               | 0.021            |
+| zvec 0.9.0                        | 1,045      | 84          | 17.09          | 41,325               | 0.019            |
 | LanceDB 0.42.1 (no index)         | 213        | 29          | 49.71          | **268,781**          | 0.036            |
 | sqlite-vec 0.1.9                  | 104        | 10          | 132.47         | 17,719               | 0.092            |
 
@@ -408,9 +413,9 @@ At 100k, a LanceDB query used 7 cores. The others used one.
 | Package               | Python dependencies ↓ | Installed, with dependencies ↓ |
 | --------------------- | --------------------- | ------------------------------ |
 | sqlite-vec 0.1.9      | **0**                 | **0.2 MB**                     |
-| vxdb 0.6.9            | **0**                 | 3.4 MB                         |
+| vxdb 0.6.10           | **0**                 | 3.6 MB                         |
 | qdrant-edge-py 0.9.0  | **0**                 | 33 MB                          |
-| zvec 0.8.1            | 1                     | 91 MB                          |
+| zvec 0.9.0            | 1                     | 94 MB                          |
 | chromadb 1.5.9        | 83                    | 356 MB                         |
 | lancedb 0.42.1        | 15                    | 415 MB                         |
 
@@ -420,15 +425,15 @@ At 100k, a LanceDB query used 7 cores. The others used one.
 | --------------------------------- | ----------------- | ---------- | ------------------ | ----------- | -------------------- | ---------------- |
 | vxdb 0.6.10                       | 0.963             | **7,389**  | 0.913              | **4,383**   | **6,225**            | **0.006**        |
 | vxdb 0.6.10, ef_search=275        | **0.986**         | 4,882      | **0.956**          | 2,748       | **6,225**            | **0.006**        |
-| zvec 0.8.1                        | 0.985             | 2,470      | 0.955              | 1,399       | 3,760                | 0.007            |
+| zvec 0.9.0                        | 0.985             | 2,491      | 0.955              | 1,444       | 3,753                | 0.007            |
 | Qdrant Edge 0.9.0 (beta)          | 0.984             | 1,984      | **0.956**          | 1,002       | 3,500                | 0.096            |
 | Chroma 1.5.9                      | 0.978             | 697        | 0.942              | 538         | 2,234                | 0.079            |
 
-At ef_search=150, vxdb answers faster than the other databases and finds fewer of the true top 100. Raise ef_search to 275 and its recall matches theirs. There it runs 2.0x as fast as zvec at both sizes, and ahead of Qdrant Edge and Chroma at both sizes. vxdb builds its graph on one thread and still inserts fastest here. These runs are on ARM, where vxdb walks the graph on 1-byte copies of the vectors. On x86 it compares full floats, as in 0.6.7.
+At ef_search=150, vxdb answers faster than the other databases and finds fewer of the true top 100. Raise ef_search to 275 and its recall matches theirs. There it runs 2.0x as fast as zvec at 10k and 1.9x at 100k, and ahead of Qdrant Edge and Chroma at both sizes. vxdb builds its graph on one thread and still inserts fastest here. These runs are on ARM, where vxdb walks the graph on 1-byte copies of the vectors. On x86 it compares full floats, as in 0.6.7.
 
 turbovec 1.1.2 stores 4-bit codes instead of full vectors. It reached 5,193 QPS at 0.961 recall at 10k, and 2,801 QPS at 0.958 at 100k using 3.7 cores per query.
 
-vxdb ran on December 9, zvec HNSW on December 8, the rest on December 7. zvec ran again alongside vxdb in both modes, and its QPS agreed within 1%.
+vxdb ran on December 9 next to zvec 0.8.1, whose QPS matched its December 8 run within 1%. zvec 0.9.0 ran on December 10 next to 0.8.1 again, which matched within 2%. The rest ran on December 7.
 
 ## API Reference
 
