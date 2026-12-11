@@ -15,13 +15,7 @@ The package is a single native wheel **under 5 MB** — it includes the compiled
 
 ## Server extras
 
-If you need the HTTP client for talking to a remote vxdb server:
-
-```bash
-pip install 'vxdb[server]'
-```
-
-This adds `httpx` as a dependency for the `Client` class.
+The HTTP `Client` for talking to a vxdb server ships in the core package and uses only the Python standard library, so `pip install vxdb` covers it. `pip install 'vxdb[server]'` still works and installs the same thing.
 
 ## Embedding providers
 

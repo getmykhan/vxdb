@@ -12,7 +12,7 @@ This package ships only the compiled `vxdb-server` binary. To talk to it from
 Python, install the core library and use its HTTP client:
 
 ```bash
-pip install "vxdb[server]"   # core engine + httpx for the client
+pip install vxdb   # core engine + the HTTP client, no dependencies
 ```
 
 ```python

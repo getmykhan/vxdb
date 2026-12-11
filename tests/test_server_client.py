@@ -63,11 +63,11 @@ def server():
     )
 
     # Wait for server to be ready
-    import httpx
+    import urllib.request
 
     for _ in range(30):
         try:
-            httpx.get(f"http://127.0.0.1:{SERVER_PORT}/collections", timeout=1.0)
+            urllib.request.urlopen(f"http://127.0.0.1:{SERVER_PORT}/collections", timeout=1.0).close()
             break
         except Exception:
             time.sleep(0.1)

@@ -259,11 +259,7 @@ pip install vxdb-server
 vxdb-server --host 0.0.0.0 --port 8080
 ```
 
-The Python `Client` lives in the core package. Install it with the `server` extra (which pulls in `httpx`):
-
-```bash
-pip install 'vxdb[server]'
-```
+The Python `Client` lives in the core package and uses only the Python standard library, so `pip install vxdb` is all it needs. `pip install 'vxdb[server]'` still works and installs the same thing.
 
 By default the server keeps collections in memory, and a restart starts empty. Pass `--path` (or set `VXDB_PATH`) to store them in the same files `vxdb.Database(path=...)` uses:
 

@@ -8,8 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 Affects: Both. `vxdb-server --path` gives agent hosts a warm store that
-survives restarts; faster persistent upserts and deletes touch the database
-only, and the in-memory agent path is unchanged.
+survives restarts, and `vxdb.Client` drops httpx, which halves an agent
+hook that talks to the server. Faster persistent upserts and deletes touch
+the database only; the in-memory agent path is unchanged.
 
 ### Added
 
@@ -68,6 +69,58 @@ only, and the in-memory agent path is unchanged.
 - **The Docker image creates `/data` owned by its `vxdb` user**, so a named
   volume mounted there is writable. The default command still runs
   in-memory: add `-e VXDB_PATH=/data` to persist.
+- **`vxdb.Client` uses only the Python standard library.** It sent requests
+  with httpx; it now uses `http.client` and keeps its connections alive, one
+  per concurrent request. vxdb has no dependencies left: `pip install vxdb`
+  is all server mode needs, and the `server` extra stays, empty, so
+  `pip install 'vxdb[server]'` keeps working. Most of the gain is httpx's
+  import, about 24 ms per process. Measured in Docker on an M4 Mac mini
+  against 0.6.10's httpx client in the same session, one vxdb-server 0.6.10
+  holding 100k 768-d HNSW rows with documents and metadata, interleaved,
+  medians of 25 processes per variant and of 7 rounds of 1,000 queries:
+
+  | 100k rows | 0.6.10 (httpx) | now |
+  |---|---|---|
+  | agent hook process (Python start, import, query, write, close) ↓ | 52.5 ms | 23.7 ms |
+  | `import vxdb` + first query ↓ | 39.4 ms | 15.4 ms |
+  | 1,000 queries, one thread ↑ | 1,464 req/s | 1,747 req/s |
+  | 1,000 queries, 4 threads sharing one client ↑ | 1,998 req/s | 2,954 req/s |
+  | installed size of `vxdb[server]` ↓ | 6,056 KiB, 8 packages | 3,580 KiB, 1 package |
+
+  50-row upserts and keyword search take as long as before: server work
+  dominates them.
+  Methods, return values, `VexClientError` messages, the 30 s timeout,
+  keep-alive and thread safety stay as they were, and
+  `tests/test_client_stdlib.py` pins them.
+- Network failures raise standard-library errors, all `OSError`s:
+  `ConnectionRefusedError` when nothing listens, `TimeoutError` after 30 s
+  without a response, `ConnectionError` when the server drops the connection.
+  Code that catches httpx errors keeps working for now (see Deprecated).
+- `Client("localhost:8080")` and other URLs without `http://` or `https://`
+  raise `ValueError` when you build the client. 0.6.10 built it and raised
+  `httpx.UnsupportedProtocol` on the first request.
+- Proxies: the client reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
+  `NO_PROXY` (either case, lowercase first) and picks a proxy the way httpx
+  did. Plain `http://` goes to the proxy with the absolute URL; `https://`
+  goes through a `CONNECT` tunnel. Two differences: on macOS and Windows,
+  httpx fell back to the system proxy settings when no variable was set, and
+  the client reads only the environment; an `https://` proxy for an
+  `https://` server and socks proxies raise `ValueError` when you build the
+  client (httpx took both, socks with its `socks` extra).
+- Before reusing a kept-alive connection, the client checks whether the
+  server closed it, as httpx did. When a connection breaks as a request goes
+  out, it resends queries, keyword and hybrid searches, counts, lists and
+  upserts once; it never resends a delete or a collection create or delete,
+  which may have landed.
+
+### Deprecated
+
+- Catching httpx exceptions from `vxdb.Client`. Where httpx is installed, a
+  network failure is also an instance of the httpx type 0.6.10 raised
+  (`httpx.ConnectError`, `httpx.ConnectTimeout`, `httpx.ReadTimeout`,
+  `httpx.ReadError` or `httpx.RemoteProtocolError`), and the client emits a
+  `DeprecationWarning`. vxdb 0.7 drops the httpx types; catch `OSError`
+  instead.
 
 ### Fixed
 
@@ -94,6 +147,9 @@ only, and the in-memory agent path is unchanged.
   query, write, close) takes 7.7 ms at 10k and 18.0 ms at 100k, against
   8.1 ms and 17.4 ms, inside the spread of the one upsert it makes. This
   removes the bulk flat insert cost listed under 0.6.10.
+- Collection names containing `?`, `#` or a `%XX` sequence reach their
+  collection. 0.6.10 sent them unescaped, so the server answered 405 or looked
+  up another name.
 
 ## [0.6.10] - 2026-12-09
 

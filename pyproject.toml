@@ -34,7 +34,7 @@ Issues = "https://github.com/getmykhan/vxdb/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
-server = ["httpx>=0.27"]
+server = []  # kept so `pip install "vxdb[server]"` still works; the client needs nothing extra
 
 [tool.maturin]
 manifest-path = "crates/vxdb-python/Cargo.toml"

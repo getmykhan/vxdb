@@ -6,10 +6,10 @@ description: "Connect to a remote vxdb server from Python."
 ## Installation
 
 ```bash
-pip install 'vxdb[server]'
+pip install vxdb
 ```
 
-This installs `httpx` as a dependency.
+The client uses only the Python standard library. `pip install 'vxdb[server]'` still works and installs the same thing.
 
 ## Connect
 
@@ -122,3 +122,5 @@ try:
 except VexClientError as e:
     print(f"Server error: {e}")
 ```
+
+Network failures raise standard-library errors, all subclasses of `OSError`: `ConnectionRefusedError` when nothing listens at the URL, `TimeoutError` when the server sends nothing for 30 seconds, and `ConnectionError` when it drops the connection.

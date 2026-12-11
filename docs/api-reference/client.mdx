@@ -14,7 +14,7 @@ client = Client("http://localhost:8080")
 ```
 
 <Note>
-Requires `httpx`. Install with `pip install 'vxdb[server]'`.
+Ships with `pip install vxdb` and uses only the Python standard library.
 </Note>
 
 ---
@@ -165,3 +165,5 @@ except VexClientError as e:
 ```
 
 `VexClientError` is raised for any 4xx or 5xx response from the server. The message includes the HTTP status code and the server's error message.
+
+Network failures raise standard-library errors, all subclasses of `OSError`: `ConnectionRefusedError` when nothing listens at the URL, `TimeoutError` when the server sends nothing for 30 seconds, and `ConnectionError` when it drops the connection.
