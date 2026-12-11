@@ -48,11 +48,13 @@ docker run -p 9090:9090 vxdb --host 0.0.0.0 --port 9090
 
 ## Persistent storage
 
-Mount a volume to persist data across container restarts:
+By default the server keeps collections in memory. Mount a volume and point `VXDB_PATH` at it to keep them across container restarts:
 
 ```bash
-docker run -p 8080:8080 -v vxdb-data:/data vxdb --host 0.0.0.0 --port 8080
+docker run -p 8080:8080 -v vxdb-data:/data -e VXDB_PATH=/data vxdb
 ```
+
+`docker stop` sends SIGTERM: the server finishes the requests in flight, saves its indexes to `/data` and exits.
 
 ## Docker Compose
 
@@ -62,6 +64,8 @@ services:
     build: .
     ports:
       - "8080:8080"
+    environment:
+      VXDB_PATH: /data
     volumes:
       - vxdb-data:/data
 

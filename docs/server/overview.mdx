@@ -22,6 +22,16 @@ vxdb-server --host 0.0.0.0 --port 8080
 
 The server is ready when you see output indicating it's listening.
 
+## Keep data across restarts
+
+By default the server keeps collections in memory, and a restart starts empty. Pass `--path` (or set `VXDB_PATH`) to store them in the same files `vxdb.Database(path=...)` uses:
+
+```bash
+vxdb-server --host 0.0.0.0 --port 8080 --path ./my_data
+```
+
+On SIGTERM or Ctrl-C the server finishes the requests in flight and saves its indexes, so the next start opens them instead of rebuilding. A server process that crashes or gets `kill -9` loses no write it acknowledged: the next start replays what changed since the last save.
+
 ## Connect from Python
 
 ```python

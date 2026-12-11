@@ -7,8 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Affects: Database (persistent upserts and deletes; the in-memory agent path
-is unchanged)
+Affects: Both. `vxdb-server --path` gives agent hosts a warm store that
+survives restarts; faster persistent upserts and deletes touch the database
+only, and the in-memory agent path is unchanged.
+
+### Added
+
+- **`vxdb-server --path DIR` keeps collections on disk** (env `VXDB_PATH`).
+  The server opens DIR with the same engine and files as
+  `vxdb.Database(path=DIR)`, so a server and embedded processes can share one
+  store. Without the flag the server stays in-memory, as before. A process
+  sees rows another process wrote once it reopens the store; for the server
+  that means a restart. Measured in Docker on an M4 Mac mini against 0.6.10's
+  server in the same session: 768-d HNSW cosine with documents and metadata,
+  one keep-alive client, median of 5 rounds:
+
+  | 100k rows | 0.6.10, in-memory | `--path` |
+  |---|---|---|
+  | restart to first query ↓ | 43.7 s (rows re-sent over HTTP) | 11 ms (58 ms, cold page cache) |
+  | server memory after start ↓ | 547 MB | 115 MB |
+  | query, top 10, p50 / p99 ↓ | 0.31 / 0.38 ms | 0.36 / 0.44 ms once warm |
+  | keyword search, p50 ↓ | 5.0 ms | 4.1 ms |
+  | upsert, 1 row, p50 / p99 ↓ | 0.31 / 0.50 ms | 0.72 / 1.15 ms |
+  | upsert, 64 rows, p50 ↓ | 15.9 ms | 16.4 ms |
+  | SIGTERM to exit ↓ | 6.5 ms (killed, nothing saved) | 71 ms (saves both indexes) |
+
+  At 10k rows a restart takes 3.1 ms (11 ms cold) instead of a 3.5 s reload.
+  For agent hooks, a warm `--path` server pays off when the hook runs `curl`:
+  one recall plus one saved note takes 5.4 ms per hook process at 100k,
+  against 29 ms for an embedded Python hook that opens the store itself. At 1M
+  rows (one in-memory reload, 5 `--path` restarts) a restart takes 92 ms (0.69
+  s cold) instead of a 9.3 min reload, and the server starts at 512 MB instead
+  of 5.5 GB. Without `--path` the server answers requests as fast as 0.6.10's:
+  over 20 interleaved rounds of 250 queries, query p50 moved +1.5% at 10k and
+  -1.8% at 100k.
+
+  What it costs:
+
+  - Each upsert writes SQLite before it returns: 0.4 ms more for one row,
+    4% more for 64 rows.
+  - The first queries after a start read pages and metadata from disk: over
+    the first 500 queries at 100k, p50 is 0.53 ms and p99 2.2 ms; at 1M,
+    5.3 ms and 19.7 ms. The same queries repeated run at the warm numbers
+    above, and at 1M at 0.64 / 1.21 ms against 0.54 / 0.68 ms in memory.
+  - At 1M a one-row upsert takes 1.05 ms instead of 0.47 ms, and a graceful
+    shutdown that saves both indexes takes 0.93 s.
+  - A hook that starts Python on every call gains nothing from the server:
+    Python start and `import urllib` cost more than an embedded open. At
+    100k, that hook takes 31 ms through the server and 29 ms embedded.
+
+### Changed
+
+- **The server shuts down gracefully on SIGTERM and SIGINT.** It stops
+  accepting connections, finishes the requests in flight, then closes the
+  database: with `--path` that saves `index.vxs` and `text.vxs` like an
+  embedded `close()`. In the Docker image the server runs as PID 1, which
+  ignored SIGTERM, so `docker stop` waited out its 10 s grace period and
+  killed it (exit 137). It now exits in 0.15 s with code 0 (median of 5 on
+  the mini).
+- **The Docker image creates `/data` owned by its `vxdb` user**, so a named
+  volume mounted there is writable. The default command still runs
+  in-memory: add `-e VXDB_PATH=/data` to persist.
 
 ### Fixed
 

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -8,6 +10,11 @@ pub struct Config {
 
     #[arg(long, default_value_t = 8080, env = "VXDB_PORT")]
     pub port: u16,
+
+    /// Keep collections in this directory, in the same files as the Python
+    /// `vxdb.Database(path=...)`. Omit it to keep everything in memory.
+    #[arg(long, env = "VXDB_PATH")]
+    pub path: Option<PathBuf>,
 }
 
 impl Config {

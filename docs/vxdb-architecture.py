@@ -27,8 +27,8 @@ ACCESS = [
          note="zero-copy, <1 µs overhead", down="FFI", imp="import vxdb",
          short="PyO3, zero-copy, <1 µs"),
     dict(title="REST server", via="HTTP client", code="Axum, async",
-         note="multi-client, in-memory", down="async request", imp="HTTP client",
-         short="Axum, async, in-memory"),
+         note="multi-client, persists with --path", down="async request", imp="HTTP client",
+         short="Axum, async, --path persists"),
 ]
 CORE = [("HNSW index", "approximate ANN"), ("Flat index", "exact search"),
         ("BM25 index", "full-text keywords"), ("SIMD distance", "cosine · L2 · dot"),
@@ -38,7 +38,7 @@ STORE = [("mmap vectors", "vectors.vex", "cyl"), ("SQLite", "store.db, metadata"
          ("Write-ahead log", "vxdb.wal", "doc"), ("Saved indexes", "index.vxs, text.vxs", "doc")]
 FACTS = [("1.5 MB", "native wheel"), ("0", "Python dependencies"), ("<10 ms", "to start")]
 TAG = "The vector database that fits in your pocket. Fast enough to be memory in the loop."
-PERSIST = "persist: Database(path=...)"
+PERSIST = "persist: Database(path=...) · vxdb-server --path"
 MINT = '<stop offset="0" stop-color="#3ce6ac"/><stop offset="1" stop-color="#00e3ff"/>'
 
 

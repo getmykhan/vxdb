@@ -1,11 +1,13 @@
 mod config;
 mod routes;
 
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::routing::{delete, get, post};
 use axum::Router;
 use clap::Parser;
+use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
@@ -21,15 +23,61 @@ async fn main() {
         .init();
 
     let cfg = config::Config::parse();
-    let db = Arc::new(Database::new());
-
-    let app = build_router(db);
+    let db = match &cfg.path {
+        None => Database::new(),
+        Some(dir) => match Database::open(dir) {
+            Ok(db) => {
+                tracing::info!("store at {}", dir.display());
+                db
+            }
+            Err(e) => {
+                eprintln!("vxdb-server: cannot open --path {}: {e}", dir.display());
+                std::process::exit(1);
+            }
+        },
+    };
 
     let addr = cfg.addr();
     tracing::info!("vxdb server listening on {}", addr);
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    let listener = TcpListener::bind(&addr).await.unwrap();
+    serve(listener, Arc::new(db), shutdown_signal())
+        .await
+        .unwrap();
+}
+
+/// Serve until `stop` resolves, let in-flight requests finish, then close the
+/// database: a store opened with `--path` saves its indexes like an embedded
+/// `close()`, so the next start opens them instead of rebuilding.
+pub async fn serve(
+    listener: TcpListener,
+    db: Arc<Database>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, build_router(db.clone()))
+        .with_graceful_shutdown(stop)
+        .await?;
+    tracing::info!("vxdb server stopped, closing the database");
+    db.close();
+    Ok(())
+}
+
+/// SIGINT (Ctrl-C) or, on Unix, SIGTERM (`kill`, `docker stop`).
+async fn shutdown_signal() {
+    let int = async { tokio::signal::ctrl_c().await.expect("SIGINT handler") };
+    #[cfg(unix)]
+    let term = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = int => {}
+        _ = term => {}
+    }
 }
 
 pub fn build_router(db: Arc<Database>) -> Router {
@@ -422,5 +470,116 @@ mod tests {
         // "both" should rank well (top 2) because it matches both vector and keyword
         let both_idx = results.iter().position(|r| r["id"] == "both").unwrap();
         assert!(both_idx <= 1, "expected 'both' in top 2, got position {}", both_idx);
+    }
+
+    // --- Persistence (--path) ---
+
+    async fn post(app: &Router, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_data_survives_router_rebuild() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        let db = Arc::new(Database::open(tmp.path()).unwrap());
+        let app = build_router(db.clone());
+        let (status, _) = post(&app, "/collections", r#"{"name":"docs","dimension":3}"#).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = post(
+            &app,
+            "/collections/docs/upsert",
+            r#"{"ids":["a","b"],"vectors":[[1,0,0],[0,1,0]],"metadata":[{"tag":"x"},{"tag":"y"}],"documents":["hello persistence","other words"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        db.close();
+        drop(app);
+
+        let app = build_router(Arc::new(Database::open(tmp.path()).unwrap()));
+        let (status, json) = post(
+            &app,
+            "/collections/docs/query",
+            r#"{"vector":[1,0,0],"top_k":1}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["results"][0]["id"], "a");
+        assert_eq!(json["results"][0]["metadata"]["tag"], "x");
+        assert_eq!(json["results"][0]["document"], "hello persistence");
+        let (_, json) = post(
+            &app,
+            "/collections/docs/keyword",
+            r#"{"query":"persistence","top_k":5}"#,
+        )
+        .await;
+        assert_eq!(json["results"][0]["id"], "a");
+    }
+
+    #[tokio::test]
+    async fn test_serve_closes_and_saves_on_shutdown() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(Database::open(tmp.path()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, db.clone(), async {
+            stopped.await.ok();
+        }));
+
+        // One keep-alive connection stays open across requests and shutdown.
+        let http = reqwest::Client::new();
+        let resp = http
+            .post(format!("{url}/collections"))
+            .json(&serde_json::json!({"name": "docs", "dimension": 3, "index": "hnsw"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = http
+            .post(format!("{url}/collections/docs/upsert"))
+            .json(&serde_json::json!({
+                "ids": ["a", "b", "c"],
+                "vectors": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "documents": ["alpha note", "beta note", "gamma note"],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = http
+            .post(format!("{url}/collections/docs/keyword"))
+            .json(&serde_json::json!({"query": "beta", "top_k": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("server stops after the signal")
+            .unwrap()
+            .unwrap();
+
+        // Closed like an embedded close: refuses calls, saved both indexes.
+        assert!(db.list_collections().is_err());
+        let coll = tmp.path().join("collections").join("docs");
+        assert!(coll.join("index.vxs").exists());
+        assert!(coll.join("text.vxs").exists());
     }
 }

@@ -86,7 +86,8 @@ pub async fn create_collection(
 }
 
 pub async fn list_collections(State(db): State<AppState>) -> impl IntoResponse {
-    // The server never closes its database, so this can't fail.
+    // The server closes its database only after the last request, so this
+    // can't fail.
     let names = db.list_collections().unwrap_or_default();
     Json(serde_json::json!({"collections": names}))
 }
@@ -113,6 +114,9 @@ pub struct UpsertRequest {
     documents: Option<Vec<String>>,
 }
 
+// ponytail: handlers call the engine on the tokio worker. With --path an upsert
+// holds it about 0.4 ms longer for SQLite (100k rows, 2026-12-09); move engine
+// calls to spawn_blocking if concurrent writers starve other routes.
 pub async fn upsert(
     State(db): State<AppState>,
     Path(name): Path<String>,

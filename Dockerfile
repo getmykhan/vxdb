@@ -9,7 +9,8 @@ RUN cargo build --release --locked -p vxdb-server
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --no-create-home --user-group vxdb
+    && useradd --system --no-create-home --user-group vxdb \
+    && mkdir /data && chown vxdb:vxdb /data
 
 COPY --from=builder /app/target/release/vxdb-server /usr/local/bin/vxdb-server
 
