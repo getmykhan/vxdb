@@ -394,13 +394,13 @@ Startup times and image sizes come from Docker on the same M4 Mac mini as the be
 
 ### Benchmarks
 
-Each engine ran alone in a Docker container on an M4 Mac mini in December 2026. The data is arXiv title embeddings (InstructorXL, 768-d, cosine) at 10,000 and 100,000 vectors. One thread sent 1,000 held-out queries in a loop, each asking for the top 100. Numbers are medians of 3 runs, and bold marks the best in each column.
+Each engine ran alone in a Docker container on an M4 Mac mini in December 2026. The data is arXiv title embeddings (InstructorXL, 768-d, cosine) at 10,000 and 100,000 vectors. One thread sent 1,000 held-out queries in a loop, each asking for the top 100. Numbers are medians of 3 runs (6 for vxdb HNSW at 10k), and bold marks the best in each column.
 
 **Exact search** is vxdb's default. Every engine here returns the true top 100:
 
 | Engine                            | QPS, 10k ↑ | QPS, 100k ↑ | p99 ms, 100k ↓ | Insert vec/s, 100k ↑ | Reopen s, 100k ↓ |
 | --------------------------------- | ---------- | ----------- | -------------- | -------------------- | ---------------- |
-| vxdb 0.6.10                       | **1,884**  | **204**     | **7.36**       | 143,400              | **0.012**        |
+| vxdb 0.6.11                       | **1,863**  | **201**     | **8.86**       | 220,796              | **0.012**        |
 | Qdrant Edge 0.9.0 (beta)          | 1,493      | 172         | 9.33           | 43,788               | 0.122            |
 | zvec 0.9.0                        | 1,045      | 84          | 17.09          | 41,325               | 0.019            |
 | LanceDB 0.42.1 (no index)         | 213        | 29          | 49.71          | **268,781**          | 0.036            |
@@ -413,7 +413,7 @@ At 100k, a LanceDB query used 7 cores. The others used one.
 | Package               | Python dependencies ↓ | Installed, with dependencies ↓ |
 | --------------------- | --------------------- | ------------------------------ |
 | sqlite-vec 0.1.9      | **0**                 | **0.2 MB**                     |
-| vxdb 0.6.10           | **0**                 | 3.6 MB                         |
+| vxdb 0.6.11           | **0**                 | 3.6 MB                         |
 | qdrant-edge-py 0.9.0  | **0**                 | 33 MB                          |
 | zvec 0.9.0            | 1                     | 94 MB                          |
 | chromadb 1.5.9        | 83                    | 356 MB                         |
@@ -423,17 +423,17 @@ At 100k, a LanceDB query used 7 cores. The others used one.
 
 | Engine                            | Recall@100, 10k ↑ | QPS, 10k ↑ | Recall@100, 100k ↑ | QPS, 100k ↑ | Insert vec/s, 100k ↑ | Reopen s, 100k ↓ |
 | --------------------------------- | ----------------- | ---------- | ------------------ | ----------- | -------------------- | ---------------- |
-| vxdb 0.6.10                       | 0.963             | **7,389**  | 0.913              | **4,383**   | **6,225**            | **0.006**        |
-| vxdb 0.6.10, ef_search=275        | **0.986**         | 4,882      | **0.956**          | 2,748       | **6,225**            | **0.006**        |
+| vxdb 0.6.11                       | 0.963             | **7,328**  | 0.913              | **4,281**   | **6,251**            | **0.006**        |
+| vxdb 0.6.11, ef_search=275        | **0.986**         | 4,746      | **0.956**          | 2,699       | **6,251**            | **0.006**        |
 | zvec 0.9.0                        | 0.985             | 2,491      | 0.955              | 1,444       | 3,753                | 0.007            |
 | Qdrant Edge 0.9.0 (beta)          | 0.984             | 1,984      | **0.956**          | 1,002       | 3,500                | 0.096            |
 | Chroma 1.5.9                      | 0.978             | 697        | 0.942              | 538         | 2,234                | 0.079            |
 
-At ef_search=150, vxdb answers faster than the other databases and finds fewer of the true top 100. Raise ef_search to 275 and its recall matches theirs. There it runs 2.0x as fast as zvec at 10k and 1.9x at 100k, and ahead of Qdrant Edge and Chroma at both sizes. vxdb builds its graph on one thread and still inserts fastest here. These runs are on ARM, where vxdb walks the graph on 1-byte copies of the vectors. On x86 it compares full floats, as in 0.6.7.
+At ef_search=150, vxdb answers faster than the other databases and finds fewer of the true top 100. Raise ef_search to 275 and its recall matches theirs. There it runs 1.9x as fast as zvec at both sizes, and ahead of Qdrant Edge and Chroma at both sizes. vxdb builds its graph on one thread and still inserts fastest here. These runs are on ARM, where vxdb walks the graph on 1-byte copies of the vectors. On x86 it compares full floats, as in 0.6.7.
 
 turbovec 1.1.2 stores 4-bit codes instead of full vectors. It reached 5,193 QPS at 0.961 recall at 10k, and 2,801 QPS at 0.958 at 100k using 3.7 cores per query.
 
-vxdb ran on December 9 next to zvec 0.8.1, whose QPS matched its December 8 run within 1%. zvec 0.9.0 ran on December 10 next to 0.8.1 again, which matched within 2%. The rest ran on December 7.
+vxdb 0.6.11 ran on December 10 next to zvec 0.9.0, whose QPS matched its earlier December 10 run within 3%. The vxdb rows come from a wheel built the way CI builds the one on PyPI. zvec 0.9.0 first ran that morning next to zvec 0.8.1, which matched its December 8 run within 2%. The rest ran on December 7.
 
 ## API Reference
 

@@ -113,6 +113,12 @@ the database only; the in-memory agent path is unchanged.
   upserts once; it never resends a delete or a collection create or delete,
   which may have landed.
 
+- The README benchmarks show 0.6.11, measured from a wheel built the way CI
+  builds the one on PyPI (rustc 1.100.1, cross-compiled for manylinux2014)
+  instead of a native source build. At matched recall vxdb runs 1.9x as fast
+  as zvec 0.9.0 at 10k and 100k; the README said 2.0x at 10k. Flat inserts
+  at 100k read 220,796 vec/s, behind LanceDB's 268,781.
+
 ### Deprecated
 
 - Catching httpx exceptions from `vxdb.Client`. Where httpx is installed, a
