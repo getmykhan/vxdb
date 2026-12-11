@@ -5,6 +5,37 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Database (persistent upserts and deletes; the in-memory agent path
+is unchanged)
+
+### Fixed
+
+- **Bulk inserts into a persistent flat collection run faster than 0.6.9
+  again.** vxdb compiled its SQL upsert again for every row it wrote. 0.6.10's
+  change-log triggers and its new `ON CONFLICT` upsert made that compile
+  slower: each row cost 2.2 µs more CPU, and bulk flat inserts ran 30% slower
+  than 0.6.9. vxdb now compiles the upsert and the delete once per connection
+  and reuses them. The triggers stay in `store.db`, so a 0.6.9 process
+  writing to a 0.6.10 store still gets its writes logged. README benchmark,
+  768-d vectors without documents, M4 Mac mini in Docker, median of 3 rounds
+  in one session:
+
+  | flat insert, vectors/s ↑ | 0.6.9 | 0.6.10 | now |
+  |---|---|---|---|
+  | 10k rows | 184,480 | 131,674 | 194,487 |
+  | 100k rows | 192,114 | 135,493 | 203,361 |
+
+  Building a flat store with documents and metadata takes 0.82 s instead of
+  1.10 s at 100k rows and 13.0 s instead of 16.1 s at 1M. A persistent delete
+  takes 5.2 µs instead of 6.2 µs at 100k (p99 13.4 µs instead of 15.9 µs).
+  HNSW builds gain 1% at 100k and 6% at 10k. Search speed, recall, reopen
+  and single-row upserts measure the same as 0.6.10. The agent hook (open,
+  query, write, close) takes 7.7 ms at 10k and 18.0 ms at 100k, against
+  8.1 ms and 17.4 ms, inside the spread of the one upsert it makes. This
+  removes the bulk flat insert cost listed under 0.6.10.
+
 ## [0.6.10] - 2026-12-09
 
 Affects: Both (every open of a persistent collection, including agent hooks

@@ -33,7 +33,11 @@ fn slot(i: usize) -> VexResult<u32> {
 /// Per-collection persistent storage combining mmap vectors + SQLite metadata.
 /// The SQLite Connection is wrapped in a Mutex for thread safety (Send + Sync).
 /// Write a row. An upsert without a document keeps the stored one, as the
-/// live keyword index does, so SQLite and the index always agree.
+/// live keyword index does, so SQLite and the index always agree. Writes reuse
+/// it through `prepare_cached`: compiling it and the log triggers once per row
+/// cost 2.6 of the 5.1 us of CPU a bulk flat insert took (0.6.10, M4 mini,
+/// Docker, 2026-12-09). SQLite recompiles a cached statement when another
+/// connection changes the schema, so triggers a peer adds later still fire.
 const UPSERT_ENTRY: &str =
     "INSERT INTO entries (id, vector_idx, metadata, document) VALUES (?1, ?2, ?3, ?4)
      ON CONFLICT(id) DO UPDATE SET vector_idx = excluded.vector_idx, metadata = excluded.metadata,
@@ -165,11 +169,9 @@ impl PersistentStorage {
             .conn
             .lock()
             .map_err(|e| VexError::Internal(e.to_string()))?;
-        conn.execute(
-            UPSERT_ENTRY,
-            params![id, vector_idx as i64, meta_json, document],
-        )
-        .map_err(|e| VexError::Internal(e.to_string()))?;
+        conn.prepare_cached(UPSERT_ENTRY)
+            .and_then(|mut s| s.execute(params![id, vector_idx as i64, meta_json, document]))
+            .map_err(|e| VexError::Internal(e.to_string()))?;
         self.writes.fetch_add(1, Ordering::Relaxed);
 
         slot(vector_idx)
@@ -190,13 +192,20 @@ impl PersistentStorage {
             .unchecked_transaction()
             .map_err(|e| VexError::Internal(e.to_string()))?;
 
-        for (i, (id, _, metadata, document)) in entries.iter().enumerate() {
-            let meta_json = serde_json::to_string(metadata)?;
-            tx.execute(
-                UPSERT_ENTRY,
-                params![id, indices[i] as i64, meta_json, document.as_deref()],
-            )
-            .map_err(|e| VexError::Internal(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(UPSERT_ENTRY)
+                .map_err(|e| VexError::Internal(e.to_string()))?;
+            for (i, (id, _, metadata, document)) in entries.iter().enumerate() {
+                let meta_json = serde_json::to_string(metadata)?;
+                stmt.execute(params![
+                    id,
+                    indices[i] as i64,
+                    meta_json,
+                    document.as_deref()
+                ])
+                .map_err(|e| VexError::Internal(e.to_string()))?;
+            }
         }
 
         tx.commit().map_err(|e| VexError::Internal(e.to_string()))?;
@@ -211,7 +220,8 @@ impl PersistentStorage {
             .lock()
             .map_err(|e| VexError::Internal(e.to_string()))?;
         let affected = conn
-            .execute("DELETE FROM entries WHERE id = ?1", params![id])
+            .prepare_cached("DELETE FROM entries WHERE id = ?1")
+            .and_then(|mut s| s.execute(params![id]))
             .map_err(|e| VexError::Internal(e.to_string()))?;
         self.writes.fetch_add(affected as u64, Ordering::Relaxed);
         Ok(affected > 0)
@@ -853,6 +863,41 @@ mod tests {
         assert!(store.changes_since(0, 10).unwrap().is_none());
         assert_eq!(store.log_head().unwrap(), None);
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn writes_after_a_peer_adds_the_log_are_logged() {
+        // A handle that wrote before the triggers existed reuses its prepared
+        // statements; SQLite recompiles them once the schema changes.
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("coll");
+        drop(PersistentStorage::create(&path, 2).unwrap());
+        raw(&path)
+            .execute_batch(
+                "DROP TRIGGER vx_log_ins; DROP TRIGGER vx_log_upd; DROP TRIGGER vx_log_del;",
+            )
+            .unwrap();
+        let writer = raw(&path);
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut old = PersistentStorage::open(&path).unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(!old.has_log());
+        old.save_entry("a", &[1.0, 0.0], &none(), None).unwrap();
+        old.save_batch(&[("b".into(), vec![1.0, 0.0], none(), None)])
+            .unwrap();
+        assert!(!old.delete_entry("missing").unwrap());
+
+        let peer = PersistentStorage::open(&path).unwrap();
+        assert!(peer.has_log());
+        let head = peer.log_head().unwrap().unwrap();
+        old.save_entry("c", &[1.0, 0.0], &none(), None).unwrap();
+        old.save_batch(&[("d".into(), vec![1.0, 0.0], none(), None)])
+            .unwrap();
+        assert!(old.delete_entry("a").unwrap());
+        let (_, changes) = peer.changes_since(head, 10).unwrap().unwrap();
+        let mut ids: Vec<&str> = changes.iter().map(|c| c.0.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "c", "d"]);
     }
 
     #[test]
