@@ -65,6 +65,14 @@ gain most on near-duplicate notes.
   going back to 0.6.11 works. 0.6.11 grows a store this version wrote by the
   nearest rule (recall@100 0.939 after growing a 90k graph to 100k) and saves
   the byte as 0, so the store stays on the nearest rule from then on.
+- The README benchmarks show 0.6.12, run on December 17 from a wheel built
+  the way CI builds the one on PyPI, next to zvec 0.9.0 (within 3% of its
+  README rows). The matched-recall row moves from `ef_search=275` to 200: it
+  finds 0.989 of the true top 100 at 10k and 0.961 at 100k, more than any
+  engine in the table, and runs 2.3x and 2.25x as fast as zvec. At the
+  default, vxdb answers 7,019 queries a second at 10k and 4,018 at 100k
+  (7,328 and 4,281 for 0.6.11), and inserts 5,421 vectors a second at 100k
+  (6,251).
 
 ## [0.6.11] - 2026-12-10
 
