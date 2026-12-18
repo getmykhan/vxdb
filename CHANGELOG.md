@@ -5,6 +5,67 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.12] - 2026-12-17
+
+Affects: Database (HNSW collections). Agent memory uses the flat index unless
+you pass `index="hnsw"`, so the default agent path is unchanged; agents on HNSW
+gain most on near-duplicate notes.
+
+### Changed
+
+- **HNSW picks each node's links with the diversity heuristic**, the rule
+  hnswlib, FAISS and Qdrant use, instead of keeping the m nearest candidates. A
+  candidate becomes a link only if no link already kept sits closer to it than
+  the node does; the nearest dropped candidates then top the list back up to
+  m / 2, which keeps outliers around a hub reachable. Measured in Docker on an
+  M4 Mac mini with arXiv title embeddings (768-d, cosine), top 100, one build
+  running both rules, median of 3 rounds, same results in every round:
+
+  | 100k vectors | 0.6.11 rule | now |
+  |---|---|---|
+  | recall@100, `ef_search=150` (default) ↑ | 0.914 | 0.941 |
+  | recall@10, default ↑ | 0.972 | 0.988 |
+  | QPS, default ↑ | 4,754 | 4,372 |
+  | insert vec/s, one thread ↑ | 6,443 | 5,442 |
+  | top-10 query on disk, p50 ↓ | 188 µs | 201 µs |
+  | one-row upsert on disk, p50 ↓ | 612 µs | 655 µs |
+
+  At matched recall it runs faster: `ef_search=200` now finds 0.961 of the true
+  top 100 at 3,354 QPS, where 0.6.11 needed `ef_search=275` for 0.956 at 2,911.
+  At 10k, the default finds 0.978 instead of 0.963 at 7,714 QPS instead of
+  7,412, and `ef_search=200` finds 0.989 at 6,360 QPS against 0.986 at 4,758
+  for 0.6.11 at 275. Memory stays at 711 MB for 100k vectors.
+
+  Clustered data gains more. 20k synthetic vectors, 6 seeds, recall@100 at
+  the default, every seed up: near-duplicates 0.668 to 0.832, 1536-d 0.921 to
+  0.999, and one dimension 20 to 100 times the others 0.918 to 0.997-0.999.
+
+  What it costs:
+
+  - Inserts run 13 to 16% slower: 5,442 vectors/s at 100k, still ahead of
+    zvec (3,753) and Qdrant Edge (3,500) in the README benchmark.
+  - At the default `ef_search=150` a 100k collection answers 8% fewer top-100
+    queries per second and a top-10 query takes 13 µs longer, because the
+    search finds more of the true neighbors. At every recall level measured it
+    runs faster than 0.6.11.
+  - Dot product keeps the nearest rule: the heuristic's reasoning needs a
+    distance, and dot product isn't one.
+
+- **Stores saved by 0.6.6 to 0.6.11 keep the nearest rule** until their graph
+  rebuilds, because mixing the rules costs recall: a graph built to 90k by the
+  old rule and grown to 100k by the new one scored 0.907 recall@100, against
+  0.912 for the old rule alone (3 insert orders). This release grows such a
+  store exactly as 0.6.11 does, with the same recall in all 3 orders. An open
+  rebuilds the graph under the new rule when 20% of it is deleted, 10% moved,
+  or more than 10% of the rows are new. To switch a store now, delete its
+  `collections/<name>/index.vxs`: the next open rebuilds the graph (18 s at
+  100k on the M4) and close saves it, and recall@100 at the default goes from
+  0.911 to 0.941.
+- `index.vxs` records the rule in a header byte that older versions ignore, so
+  going back to 0.6.11 works. 0.6.11 grows a store this version wrote by the
+  nearest rule (recall@100 0.939 after growing a 90k graph to 100k) and saves
+  the byte as 0, so the store stays on the nearest rule from then on.
+
 ## [0.6.11] - 2026-12-10
 
 Affects: Both. `vxdb-server --path` gives agent hosts a warm store that
