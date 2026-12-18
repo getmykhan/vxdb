@@ -250,6 +250,9 @@ pub struct HnswIndex {
     /// Nodes an upsert moved to a new vector since the graph was built fresh.
     /// Their stale in-links wear the graph down.
     moved_since_build: u64,
+    /// Choose links by the diversity heuristic (see `select_neighbors`). A
+    /// loaded graph keeps the rule it was built with.
+    diverse: bool,
 }
 
 /// Where a snapshot load finds each node's vector.
@@ -340,6 +343,7 @@ impl HnswIndex {
             level_rng: StdRng::seed_from_u64(LEVEL_SEED),
             levels_drawn: 0,
             moved_since_build: 0,
+            diverse: metric != Metric::DotProduct,
         }
     }
 
@@ -566,6 +570,7 @@ impl HnswIndex {
         let saved_norms = saved(SectionKind::Norms)?;
         let saved_scales = saved(SectionKind::Scales)?;
         let (levels_drawn, moved_since_build) = (h.levels_drawn, h.moved_since_build);
+        let diverse = h.diverse && metric != Metric::DotProduct;
         drop(snap);
         config.copies = config.keep_copies(dimension, metric);
         let (vectors, norms, codes, scales) = match src {
@@ -617,6 +622,7 @@ impl HnswIndex {
             level_rng,
             levels_drawn,
             moved_since_build,
+            diverse,
         })
     }
 
@@ -871,13 +877,37 @@ impl HnswIndex {
             .collect()
     }
 
-    /// The `m` nearest of `sorted` (ascending distance to the base), as in 0.6.4.
-    // ponytail: the diversity heuristic (Malkov & Yashunin, Algorithm 4) lifted
-    // recall@100 at 100k from 0.914 to 0.942, but on hub and dot-product data it
-    // left nodes unreachable, and refilling the pruned slots cost 18% of build
-    // speed at 10k. Revisit with an ef_search sweep at equal recall.
+    /// Up to `m` links from `sorted` (ascending distance to the base), by the
+    /// diversity heuristic (Malkov & Yashunin, Algorithm 4; hnswlib's
+    /// getNeighborsByHeuristic2): a candidate joins only if no kept link is
+    /// closer to it than the base is. The dropped ones then refill, nearest
+    /// first, up to m / 2, which keeps hub-like data reachable. Dot product
+    /// keeps the plain m nearest: it breaks the triangle reasoning the rule
+    /// relies on.
     fn select_neighbors(&self, sorted: &[Candidate], m: usize) -> Vec<u32> {
-        sorted.iter().take(m).map(|c| c.idx).collect()
+        if !self.diverse || sorted.len() <= m {
+            return sorted.iter().take(m).map(|c| c.idx).collect();
+        }
+        let mut kept: Vec<u32> = Vec::with_capacity(m);
+        let mut dropped: Vec<u32> = Vec::new();
+        for c in sorted {
+            if kept.len() >= m {
+                break;
+            }
+            let p = self.probe_of(c.idx);
+            if kept.iter().all(|&k| self.dist(&p, k) >= c.distance) {
+                kept.push(c.idx);
+            } else {
+                dropped.push(c.idx);
+            }
+        }
+        for d in dropped {
+            if kept.len() >= m / 2 {
+                break;
+            }
+            kept.push(d);
+        }
+        kept
     }
 
     /// Neighbors for `q` at layers `0..=min(level, max_layer)`, found by
@@ -1268,6 +1298,7 @@ impl VectorIndex for HnswIndex {
             node_count: n as u64,
             levels_drawn: self.levels_drawn,
             moved_since_build: self.moved_since_build,
+            diverse: self.diverse,
         };
         let mut sections = vec![
             (SectionKind::Slots as u32, le_bytes_u32(&self.slots)),
@@ -1966,6 +1997,7 @@ mod tests {
             ef_construction: h.config.ef_construction as u32,
             levels_drawn: meta.levels_drawn,
             moved_since_build: meta.moved_since_build,
+            diverse: meta.diverse,
             ..Default::default()
         };
         let refs: Vec<(u32, &[u8])> = sections.iter().map(|(k, b)| (*k, &b[..])).collect();
@@ -2657,5 +2689,90 @@ mod tests {
 
         let results = idx.search(&[1.0, 0.0, 0.0], 1).unwrap();
         assert_eq!(results[0].metadata["tag"], "test");
+    }
+
+    /// Candidates `ids` with their distance to node `base`, nearest first.
+    fn candidates(h: &HnswIndex, base: &str, ids: &[&str]) -> Vec<Candidate> {
+        let p = h.probe_of(h.node(base).unwrap());
+        let mut c: Vec<Candidate> = ids
+            .iter()
+            .map(|id| {
+                let idx = h.node(id).unwrap();
+                Candidate {
+                    idx,
+                    distance: h.dist(&p, idx),
+                }
+            })
+            .collect();
+        c.sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap());
+        c
+    }
+
+    fn index_of(points: &[(&str, [f32; 2])]) -> HnswIndex {
+        let mut h = HnswIndex::new(2, Metric::Euclidean, HnswConfig::default());
+        for (id, v) in points {
+            h.insert(id.to_string(), v.to_vec(), HashMap::new())
+                .unwrap();
+        }
+        h
+    }
+
+    #[test]
+    fn test_diverse_selection_drops_shadowed_candidates() {
+        // b sits next to a, so a link to a already covers it; c lies the
+        // other way from the base.
+        let mut h = index_of(&[
+            ("base", [0.0, 0.0]),
+            ("a", [1.0, 0.0]),
+            ("b", [1.1, 0.1]),
+            ("c", [0.0, 1.2]),
+        ]);
+        let ids = |v: &[&str]| v.iter().map(|id| h.node(id).unwrap()).collect::<Vec<_>>();
+        let (ac, ab) = (ids(&["a", "c"]), ids(&["a", "b"]));
+        let sorted = candidates(&h, "base", &["a", "b", "c"]);
+        assert_eq!(h.select_neighbors(&sorted, 2), ac);
+        h.diverse = false;
+        assert_eq!(h.select_neighbors(&sorted, 2), ab, "the nearest rule");
+    }
+
+    #[test]
+    fn test_diverse_selection_refills_to_half_m() {
+        // Every point past a hides behind a. The rule alone keeps one link;
+        // the nearest dropped ones top it up to m / 2 = 3.
+        let near: Vec<(String, [f32; 2])> = (1..=6)
+            .map(|k| (format!("n{k}"), [1.0 + 0.01 * k as f32, 0.01 * k as f32]))
+            .collect();
+        let mut pts = vec![("base", [0.0, 0.0]), ("a", [1.0, 0.0])];
+        pts.extend(near.iter().map(|(id, v)| (id.as_str(), *v)));
+        let h = index_of(&pts);
+        let all: Vec<&str> = pts[1..].iter().map(|(id, _)| *id).collect();
+        let want: Vec<u32> = ["a", "n1", "n2"]
+            .iter()
+            .map(|id| h.node(id).unwrap())
+            .collect();
+        assert_eq!(h.select_neighbors(&candidates(&h, "base", &all), 6), want);
+    }
+
+    #[test]
+    fn test_dot_product_keeps_the_nearest_rule() {
+        let rule = |m| HnswIndex::new(2, m, HnswConfig::default()).diverse;
+        assert!(rule(Metric::Euclidean) && rule(Metric::Cosine));
+        assert!(!rule(Metric::DotProduct));
+    }
+
+    #[test]
+    fn test_saved_graph_keeps_its_rule() {
+        let store: Vec<Vec<f32>> = (0..50)
+            .map(|i| vec![i as f32, (i * 7 % 11) as f32])
+            .collect();
+        let mut h = HnswIndex::new(2, Metric::Euclidean, HnswConfig::default());
+        for (i, v) in store.iter().enumerate() {
+            h.insert_slot(i.to_string(), v.clone(), HashMap::new(), i as u32)
+                .unwrap();
+        }
+        assert!(reload(&h, &store, |_| {}).unwrap().diverse, "a new graph");
+        // As 0.6.6 to 0.6.11 built it: it keeps growing by the nearest rule.
+        h.diverse = false;
+        assert!(!reload(&h, &store, |_| {}).unwrap().diverse, "an old graph");
     }
 }

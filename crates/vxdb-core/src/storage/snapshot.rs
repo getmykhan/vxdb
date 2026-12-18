@@ -74,6 +74,10 @@ pub struct Header {
     pub levels_drawn: u64,
     /// Nodes moved by upserts since the graph was last built fresh.
     pub moved_since_build: u64,
+    /// The graph chose its links by the diversity heuristic (byte 14). 0.6.6
+    /// to 0.6.11 left the byte 0, so their graphs keep the nearest rule until
+    /// a rebuild and never mix the two.
+    pub diverse: bool,
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -91,6 +95,7 @@ impl Header {
         b[8..12].copy_from_slice(&VERSION.to_le_bytes());
         b[12] = self.index_kind;
         b[13] = self.metric;
+        b[14] = self.diverse as u8;
         b[16..20].copy_from_slice(&self.dimension.to_le_bytes());
         b[20..24].copy_from_slice(&self.m.to_le_bytes());
         b[24..32].copy_from_slice(&self.node_count.to_le_bytes());
@@ -123,6 +128,7 @@ impl Header {
             ef_construction: u32_at(b, 76),
             levels_drawn: u64_at(b, 80),
             moved_since_build: u64_at(b, 88),
+            diverse: b[14] == 1,
         };
         Some((h, u32_at(b, 96)))
     }
@@ -344,6 +350,7 @@ mod tests {
             ef_construction: 200,
             levels_drawn: 3,
             moved_since_build: 1,
+            diverse: true,
         }
     }
 
@@ -511,5 +518,14 @@ mod tests {
         assert_eq!(Snapshot::read(tmp.path(), GRAPH).unwrap().header, h2);
         remove(tmp.path());
         assert!(Snapshot::read(tmp.path(), GRAPH).is_none());
+    }
+
+    #[test]
+    fn rule_byte_reads_zero_as_nearest() {
+        // 0.6.6 to 0.6.11 left byte 14 zero: their graphs read as the nearest rule.
+        let mut b = header().to_bytes(0);
+        assert_eq!(b[14], 1);
+        b[14] = 0;
+        assert!(!Header::from_bytes(&b).unwrap().0.diverse);
     }
 }

@@ -787,6 +787,7 @@ impl Collection {
                     ef_construction: hc.ef_construction as u32,
                     levels_drawn: meta.levels_drawn,
                     moved_since_build: meta.moved_since_build,
+                    diverse: meta.diverse,
                     ..base.clone()
                 };
                 if write(snapshot::GRAPH, &header, &sections) {
@@ -3495,5 +3496,25 @@ mod tests {
             c.delete("y").unwrap();
             assert!(c.needs_snapshot(), "{kind:?}: y inserted, then deleted");
         }
+    }
+
+    #[test]
+    fn test_saved_graph_keeps_its_neighbor_rule() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let f = tmp.path().join("c").join("index.vxs");
+        let rule = || fs::read(&f).unwrap()[14];
+        assert!(snap_store(tmp.path(), 2000).save_snapshot());
+        assert_eq!(rule(), 1, "a new graph saves the diverse rule");
+        // A graph from 0.6.6 to 0.6.11 has 0 there. It grows and saves by the
+        // nearest rule, so its links never mix the two.
+        let mut b = fs::read(&f).unwrap();
+        b[14] = 0;
+        fs::write(&f, b).unwrap();
+        let mut c = Collection::open(&tmp.path().join("c")).unwrap();
+        assert!(c.loaded_from_snapshot);
+        c.upsert_batch(vec!["new".into()], snap_vecs(7, 1), vec![HashMap::new()])
+            .unwrap();
+        assert!(c.save_snapshot());
+        assert_eq!(rule(), 0);
     }
 }

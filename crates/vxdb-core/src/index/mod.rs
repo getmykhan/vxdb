@@ -22,6 +22,8 @@ pub struct SnapshotMeta {
     pub node_count: u64,
     pub levels_drawn: u64,
     pub moved_since_build: u64,
+    /// Links chosen by the diversity heuristic (see `snapshot::Header`).
+    pub diverse: bool,
 }
 
 pub trait VectorIndex: Send + Sync {

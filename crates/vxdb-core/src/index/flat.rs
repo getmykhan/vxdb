@@ -319,6 +319,7 @@ impl VectorIndex for FlatIndex {
             node_count: self.ids.len() as u64,
             levels_drawn: 0,
             moved_since_build: 0,
+            diverse: false,
         };
         Some((
             meta,
