@@ -1,10 +1,11 @@
 """Type stubs for the vxdb native extension (_vxdb)."""
 
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 class SearchResult(TypedDict):
     id: str
     score: float
+    distance: NotRequired[float]  # query() hits only
     metadata: dict[str, Any]
     document: str | None
 

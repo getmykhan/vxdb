@@ -103,7 +103,7 @@ class WorkingMemory:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._embed = embed
-        self._metric = metric
+        self._metric = metric.lower()  # the engine takes any case; _similarity compares lowercase
         self._seq = 0
         self._closed = False
         self._clock = clock or time  # injectable so TTL tests need no sleeps
@@ -117,7 +117,7 @@ class WorkingMemory:
         self.timing: dict[str, list[float]] = {"embed_us": [], "write_us": [], "query_us": []}
         self._db = Database()  # path=None -> in-memory; instant create
         self._name = name or f"wm-{uuid.uuid4().hex[:8]}"
-        dim = len(self._embed_one("dimension probe"))
+        dim = self._dim = len(self._embed_one("dimension probe"))
         self._col = self._db.create_collection(self._name, dimension=dim, metric=metric, index=index)
 
     # -- embedding helpers -------------------------------------------------
@@ -281,6 +281,19 @@ class WorkingMemory:
     def stats(self) -> dict:
         """Item count, counters (adds, recalls, expired_purged) and latency summaries."""
         return {"items": len(self), **self._counters, "timing": self.timing_summary()}
+
+    # -- persistent facts --------------------------------------------------
+    def save(self, path: str, *, distill: Callable[[list[dict]], list] | None = None) -> list[str]:
+        """Merge this session into the facts saved at ``path`` (created on first save).
+
+        ``path`` is a str or path-like. ``distill`` is your function, like ``embed``: it
+        gets the session's items and returns the facts to keep. With none, the items are
+        saved as they are. Returns one fact id per fact. Read them back with
+        :func:`vxdb.agent.load`; the merge rules are in :mod:`vxdb.agent.facts`.
+        """
+        from vxdb.agent.facts import save
+
+        return save(self, path, distill=distill)
 
     # -- lifecycle ---------------------------------------------------------
     def __len__(self) -> int:

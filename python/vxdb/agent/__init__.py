@@ -5,6 +5,7 @@ primitive is :class:`WorkingMemory`, an ephemeral, in-process scratchpad an agen
 can consult on every step of its loop.
 """
 
+from vxdb.agent.facts import load
 from vxdb.agent.memory import Recall, WorkingMemory, scratch
 
-__all__ = ["WorkingMemory", "Recall", "scratch"]
+__all__ = ["WorkingMemory", "Recall", "scratch", "load"]

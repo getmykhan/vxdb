@@ -702,6 +702,26 @@ def test_keyword_and_hybrid_hits_carry_their_metadata(index):
             assert h["metadata"] == {"n": int(h["id"][1:])}, h["id"]
 
 
+@pytest.mark.parametrize("index", ["flat", "hnsw"])
+def test_query_hits_carry_distance_other_searches_do_not(index):
+    # query() scores are distances; BM25 and RRF scores are not, so only
+    # query() hits get the explicit "distance" key.
+    coll = vxdb.Database().create_collection("d", dimension=3, index=index)
+    coll.upsert(
+        ["a", "b"],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        [{"k": 1}, {"k": 1}],
+        ["alpha note", "beta note"],
+    )
+    q = [1.0, 0.0, 0.0]
+    hits = coll.query(q, top_k=2) + coll.query(q, top_k=2, filter={"k": {"$eq": 1}})
+    assert len(hits) == 4
+    for h in hits:
+        assert h["distance"] == h["score"]
+    for h in coll.keyword_search("alpha", top_k=2) + coll.hybrid_query(q, "alpha", top_k=2):
+        assert "distance" not in h
+
+
 # Agent hooks and parallel sessions write one store from many processes at once.
 _WRITER = """
 import random, sys, vxdb

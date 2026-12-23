@@ -139,9 +139,15 @@ def test_methods_and_return_shapes(client):
 
     hits = coll.query(vector=[1.0, 0.0, 0.0], top_k=2)
     assert [h["id"] for h in hits] == ["a", "b"]
-    assert hits[0] == {"id": "a", "score": hits[0]["score"], "metadata": {"color": "red"}, "document": "red apple"}
+    assert hits[0] == {
+        "id": "a",
+        "score": hits[0]["score"],
+        "distance": hits[0]["score"],
+        "metadata": {"color": "red"},
+        "document": "red apple",
+    }
     assert isinstance(hits[0]["score"], float)
-    assert coll.query(vector=[0.0, 0.0, 1.0], top_k=1)[0] == {"id": "c", "score": 0.0, "metadata": {}}
+    assert coll.query(vector=[0.0, 0.0, 1.0], top_k=1)[0] == {"id": "c", "score": 0.0, "distance": 0.0, "metadata": {}}
     assert [h["id"] for h in coll.query(vector=[1.0, 0.0, 0.0], filter={"color": {"$eq": "green"}})] == ["b"]
     assert [h["id"] for h in coll.keyword_search("pear")] == ["b"]
     assert coll.hybrid_query(vector=[1.0, 0.0, 0.0], query="apple", top_k=1)[0]["id"] == "a"

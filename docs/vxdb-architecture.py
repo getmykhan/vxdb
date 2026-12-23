@@ -21,8 +21,8 @@ def e(s):
 # ---- shared content -------------------------------------------------------
 ACCESS = [
     dict(title="Agent working memory", via="vxdb.agent", code="scratch(embed)",
-         note="ephemeral, in-memory", down="in-process", imp="from vxdb.agent import scratch",
-         short="scratch(embed), ephemeral"),
+         note="ephemeral; save() keeps facts", down="in-process", imp="from vxdb.agent import scratch",
+         short="scratch, save() keeps facts"),
     dict(title="Embedded", via="import vxdb", code="PyO3 extension",
          note="zero-copy, <1 µs overhead", down="FFI", imp="import vxdb",
          short="PyO3, zero-copy, <1 µs"),
@@ -38,7 +38,7 @@ STORE = [("mmap vectors", "vectors.vex", "cyl"), ("SQLite", "store.db, metadata"
          ("Write-ahead log", "vxdb.wal", "doc"), ("Saved indexes", "index.vxs, text.vxs", "doc")]
 FACTS = [("1.5 MB", "native wheel"), ("0", "Python dependencies"), ("<10 ms", "to start")]
 TAG = "The vector database that fits in your pocket. Fast enough to be memory in the loop."
-PERSIST = "persist: Database(path=...) · vxdb-server --path"
+PERSIST = "persist: Database(path=...) · vxdb-server --path · wm.save(path)"
 MINT = '<stop offset="0" stop-color="#3ce6ac"/><stop offset="1" stop-color="#00e3ff"/>'
 
 

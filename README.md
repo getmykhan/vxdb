@@ -25,7 +25,7 @@ pip install vxdb
 
 | [Ephemeral: agent working memory](#memory-in-the-loop)                                                 | [Persistent: vector database](#the-vector-database-persistent)                                    |
 | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Working memory your agent reads and writes on every step. Create it at the start of a run, drop it at the end. | Persistent collections: mmap + SQLite + WAL, four ways to search, optional HTTP server. |
+| Working memory your agent reads and writes on every step. Create it at the start of a run, drop it at the end, or `save()` its facts for the next run. | Persistent collections: mmap + SQLite + WAL, four ways to search, optional HTTP server. |
 | `scratch(embed)`, then `recall` in about 100 microseconds.                                | `Database(path=...)` and the data survives restarts.                                  |
 | [Jump to working memory](#memory-in-the-loop)                                             | [Jump to the database](#the-vector-database-persistent)                                  |
 
@@ -51,7 +51,7 @@ docs.upsert(ids=["a"], vectors=[embed("hello")], documents=["hello"])
 
 ## Memory in the loop
 
-A query returns in about 100 microseconds in-process, three orders of magnitude below a networked database. At that latency your agent can check memory before every action and write memory after every observation. `scratch()` creates a semantic scratchpad in memory with no setup; it lasts for the run and `close()` drops it.
+A query returns in about 100 microseconds in-process, three orders of magnitude below a networked database. At that latency your agent can check memory before every action and write memory after every observation. `scratch()` creates a semantic scratchpad in memory with no setup; it lasts for the run and `close()` drops it. `save()` turns a run into facts on disk, and the next run reads them with `load()`; see [Persistent facts](#persistent-facts).
 
 ### Create a scratchpad
 
@@ -158,6 +158,43 @@ wm.timing_summary()
 # each with count / p50_us / p99_us / mean_us / max_us
 ```
 
+### Persistent facts
+
+The scratchpad holds a run verbatim. When the run ends, `save(path, distill=...)` turns it into facts and merges them into a vxdb database at `path`. Every run saves to the same path, and the next run reads all saved facts with `load()`:
+
+```python
+from vxdb.agent import load, scratch
+
+facts = load("./agent-memory", embed)  # facts from earlier runs; empty on the first run
+wm = scratch(embed)                    # this run's scratchpad
+
+facts.recall("which database does the project use?", k=3)
+wm.add("user: use Postgres, not SQLite", importance=2.0)
+
+wm.save("./agent-memory", distill=distill)  # merge this run's facts; returns their ids
+```
+
+`distill` is your function, the same pattern as `embed`, so vxdb makes no model call. It receives the run's items as dicts with `id`, `text`, `metadata` and `importance`. Items with auto ids come in add order; custom ids sort by length, then text. It returns the facts to keep: strings, or dicts with `text` and optional `metadata`, `importance`, `source` and `replaces`. `source` records where a fact came from, and `replaces` takes the id of a saved fact that this one supersedes. Without `distill`, `save()` keeps every item as it is.
+
+```python
+def distill(items):
+    notes = "\n".join(f"- {it['text']}" for it in items)
+    reply = llm(f"List the durable facts in these notes, one per line:\n{notes}")  # your model
+    return [line.removeprefix("- ") for line in reply.splitlines() if line.strip()]
+```
+
+`save()` follows these rules:
+
+- Every save to a path writes to the same collection, so facts from all runs end up in one place. Fact ids carry the save's session number (`s1-0`, `s2-3`) and never collide.
+- It skips a fact whose exact text is already saved and returns that fact's id. A fact that a newer fact `replaces` doesn't count, in the same run or a later one, so the agent can return to an earlier answer. `save()` never deletes or rewrites a saved fact.
+- It keeps a `replaces` link when it names a saved fact or an item saved in the same call, and drops one that names an item it leaves out.
+- It leaves out items added with a `ttl`, since those mark run state.
+- It raises `ValueError` when your embedder's dimension or the scratchpad's metric differs from the saved facts, before it calls `distill`.
+- It reads the scratchpad with one query, which lists every item on the default flat index. An HNSW scratchpad of a few thousand items can't list them all, so `save()` raises `RuntimeError` and writes nothing.
+- Two processes can save to one path at the same time. They take turns on a lock file, and neither loses a fact (tested on Linux; the Windows lock path is untested). `save()` holds the lock while your embedder runs for the new facts, so a hung embedder blocks other saves to that path.
+
+`save()` and `load()` take a str or a `pathlib.Path`. `load()` returns a read-only `WorkingMemory`: `recall`, `match`, `seen` and `stats` work as on a scratchpad, and `add` and `save` raise. It reads the facts saved when you call it, so call `load()` again to see a later save. The scratchpad stays in memory until you call `save()`, and `load()` on a path with no saved facts writes nothing.
+
 The [agent working memory notebook](examples/agent_working_memory.ipynb) runs the full loop and a with/without A/B where a bounded-window agent fails without memory and succeeds with it.
 
 ## The vector database (persistent)
@@ -208,7 +245,7 @@ results = collection.hybrid_query(
 results = collection.keyword_search(query="machine learning", top_k=5)
 ```
 
-Every result returns `{"id", "score", "metadata", "document"}`.
+Every result returns `{"id", "score", "metadata", "document"}`. `query()` hits also carry `distance`, the same number as `score`: 0 means identical and lower is closer. Keyword and hybrid scores rank higher-is-better, so their hits have no `distance`.
 
 ### The persistence stack
 
@@ -440,7 +477,7 @@ vxdb 0.6.12 ran on December 17 next to zvec 0.9.0, whose QPS matched its Decembe
 ### Agent working memory
 
 ```python
-from vxdb.agent import scratch
+from vxdb.agent import load, scratch
 
 wm = scratch(embed)  # embed: EmbeddingFunction or callable list[str] -> list[list[float]]
 
@@ -452,10 +489,13 @@ wm.seen(text, threshold=0.85)                     # True if match() finds one
 wm.timing_summary()                               # live latency: embed vs store, p50/p99
 wm.stats()                                        # items, adds, recalls, expired_purged, timing
 len(wm)                                           # items currently stored
+wm.save(path, *, distill=None)                    # merge this run's facts into path; one fact id per fact
 wm.close()                                        # drop the scratchpad (idempotent)
+
+facts = load(path, embed)                         # read-only WorkingMemory over the facts saved at path
 ```
 
-`WorkingMemory` is a context manager: `with scratch(embed) as wm:` closes on exit. Recall hits expose `.text`, `.similarity` (higher is better), `.score` (similarity weighted by importance, the ranking key), `.importance`, `.metadata`, and `.id`, and are plain dicts underneath, so they serialize to JSON as-is. `where=` takes the same filter operators as `collection.query`.
+`WorkingMemory` is a context manager: `with scratch(embed) as wm:` closes on exit. Recall hits expose `.text`, `.similarity` (higher is better), `.score` (similarity weighted by importance, the ranking key), `.importance`, `.metadata`, and `.id`, and are plain dicts underneath, so they serialize to JSON as-is. `where=` takes the same filter operators as `collection.query`. `distill(items)` gets dicts with `id`, `text`, `metadata` and `importance` and returns strings or dicts with `text` and optional `metadata`, `importance`, `source` and `replaces`; see [Persistent facts](#persistent-facts).
 
 ### Python (Embedded)
 

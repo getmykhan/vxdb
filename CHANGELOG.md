@@ -5,6 +5,63 @@ All notable changes to vxdb will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Affects: Both. Agent memory gains `save()` and `load()` for facts that outlast
+a run, plus a metric-name fix. `query()` hits gain a `distance` key in embedded
+mode and from `vxdb-server`; nothing else in the database changes.
+
+### Added
+
+- **`query()` hits carry `distance`.** Each hit from `Collection.query`, in
+  embedded mode and from `vxdb-server`, now has a `distance` key holding the
+  same number as `score`: 0 means identical and lower is closer. Keyword and
+  hybrid hits keep `score` only, since BM25 and RRF scores rank
+  higher-is-better. `score` stays as it was, so no code breaks.
+- **Search hits build faster.** The Python binding now reuses interned keys
+  for every hit dict instead of making new key strings per hit. On the Mac
+  mini in Docker (10k x 384-d, in-memory, 5 alternating rounds), a top-100
+  HNSW query went from 121.4 to 116.6 µs p50, with the new `distance` key
+  included. Top-10 queries stayed within noise.
+- **Agent memory keeps facts across runs.** `WorkingMemory.save(path,
+  distill=fn)` turns the scratchpad into facts and merges them into a vxdb
+  database at `path` (a str or `pathlib.Path`). `vxdb.agent.load(path, embed)`
+  reads them back in a later run as a read-only `WorkingMemory` with `recall`,
+  `match` and `seen`; its `add` and `save` raise. vxdb makes no model call:
+  `distill` is your function, like `embed`. It gets the run's items (auto ids
+  in add order, custom ids sorted by length, then text) and returns strings or
+  dicts with `text` and optional `metadata`, `importance`, `source` and
+  `replaces`. Without it, `save()` keeps every item verbatim.
+- **Every save to a path lands in one collection.** Repeated runs add to the
+  same `wm_facts` collection (flat index), and fact ids carry the save's
+  session number (`s1-0`, `s2-3`), so two runs never collide. `save()` skips a
+  fact whose exact text is already saved and not replaced by a newer fact,
+  returns the saved id for it, and never deletes or rewrites a saved fact. A
+  fact replaced earlier in the same save doesn't count either, so an agent
+  that goes back to an earlier answer gets a new current fact. An item's
+  `importance` carries over and ranks recall on the loaded facts. Items added
+  with a `ttl` stay out, and a `replaces` link to an item that stays out is
+  dropped. The collection's `config.json` is the only record of dimension and
+  metric; a different embedder dimension or metric raises `ValueError` before
+  the distiller runs. `save()` lists the scratchpad with one query, so it needs
+  the default flat index: an HNSW graph search missed 21 of 5,000 items in
+  Docker, and `save()` raises `RuntimeError` instead of saving part of a run.
+- **Processes can save to one path at the same time.** Saves take turns on
+  `<path>/facts.lock` (tested on Linux; the Windows path is untested). In
+  Docker, 8 processes saving 5 times each at once stored all 801 facts, the
+  shared one once, each vector under its own id. Without the lock, a 4-process
+  run lost or doubled facts and one writer crashed. `save()` holds the lock
+  while your embedder runs for the new facts, so a hung embedder blocks other
+  saves to that path.
+
+### Fixed
+
+- **`scratch(embed, metric="COSINE")` reports real similarities.** The engine
+  accepts a metric in any case, but `WorkingMemory` compared the name
+  case-sensitively and mapped an uppercase `"COSINE"` like euclidean, so an
+  exact match came back with similarity 0 instead of 1. The metric name is now
+  lowercased once.
+
 ## [0.6.12] - 2026-12-17
 
 Affects: Database (HNSW collections). Agent memory uses the flat index unless

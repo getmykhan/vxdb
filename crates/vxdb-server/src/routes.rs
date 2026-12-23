@@ -158,6 +158,9 @@ fn default_top_k() -> usize {
 struct QueryResultItem {
     id: String,
     score: f32,
+    /// Set on `query` hits only: keyword and hybrid scores are not distances.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distance: Option<f32>,
     metadata: HashMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     document: Option<String>,
@@ -184,6 +187,7 @@ pub async fn query(
                 .map(|sr| QueryResultItem {
                     id: sr.id,
                     score: sr.score,
+                    distance: Some(sr.score),
                     metadata: sr.metadata,
                     document: sr.document,
                 })
@@ -222,6 +226,7 @@ pub async fn hybrid_query(
                 .map(|sr| QueryResultItem {
                     id: sr.id,
                     score: sr.score,
+                    distance: None,
                     metadata: sr.metadata,
                     document: sr.document,
                 })
@@ -251,6 +256,7 @@ pub async fn keyword_search(
                 .map(|sr| QueryResultItem {
                     id: sr.id,
                     score: sr.score,
+                    distance: None,
                     metadata: sr.metadata,
                     document: sr.document,
                 })

@@ -251,6 +251,7 @@ mod tests {
         let results = json["results"].as_array().unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["id"], "a");
+        assert!(results.iter().all(|r| r["distance"] == r["score"]));
     }
 
     #[tokio::test]
@@ -439,6 +440,7 @@ mod tests {
         let json = body_json(resp.into_body()).await;
         let results = json["results"].as_array().unwrap();
         assert!(results.len() >= 2);
+        assert!(results.iter().all(|r| r.get("distance").is_none()));
 
         // Hybrid query
         let resp = app
@@ -462,6 +464,7 @@ mod tests {
 
         // every hybrid result should carry its document text
         assert!(results.iter().all(|r| r["document"].is_string()));
+        assert!(results.iter().all(|r| r.get("distance").is_none()));
 
         // "both" should rank well (top 2) because it matches both vector and keyword
         let both_idx = results.iter().position(|r| r["id"] == "both").unwrap();

@@ -4,7 +4,7 @@ use std::path::Path;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyList, PyTuple};
 use pyo3::IntoPyObjectExt;
 
 use vxdb_core::collection::Database as CoreDatabase;
@@ -95,22 +95,30 @@ fn vex_err(e: vxdb_core::VexError) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
+/// `distance` marks `query()` hits, whose score is a distance; BM25 and RRF
+/// scores from keyword and hybrid search are not.
 fn results_to_py(
     py: Python<'_>,
     results: Vec<vxdb_core::types::SearchResult>,
+    distance: bool,
 ) -> PyResult<Vec<Py<PyAny>>> {
     results
         .into_iter()
         .map(|r| {
+            // Interned keys and one shared float: no per-hit key strings.
             let dict = PyDict::new(py);
-            dict.set_item("id", &r.id)?;
-            dict.set_item("score", r.score)?;
+            dict.set_item(pyo3::intern!(py, "id"), &r.id)?;
+            let score = PyFloat::new(py, r.score as f64);
+            dict.set_item(pyo3::intern!(py, "score"), &score)?;
+            if distance {
+                dict.set_item(pyo3::intern!(py, "distance"), &score)?;
+            }
             let meta_dict = PyDict::new(py);
             for (k, v) in &r.metadata {
                 meta_dict.set_item(k, json_to_py(py, v)?)?;
             }
-            dict.set_item("metadata", meta_dict)?;
-            dict.set_item("document", r.document)?;
+            dict.set_item(pyo3::intern!(py, "metadata"), meta_dict)?;
+            dict.set_item(pyo3::intern!(py, "document"), r.document)?;
             dict.into_py_any(py)
         })
         .collect()
@@ -218,7 +226,7 @@ impl Collection {
             })
             .map_err(vex_err)?;
 
-        results_to_py(py, results)
+        results_to_py(py, results, true)
     }
 
     #[pyo3(signature = (vector, query, top_k = 10, alpha = 0.5))]
@@ -239,7 +247,7 @@ impl Collection {
             })
             .map_err(vex_err)?;
 
-        results_to_py(py, results)
+        results_to_py(py, results, false)
     }
 
     #[pyo3(signature = (query, top_k = 10))]
@@ -257,7 +265,7 @@ impl Collection {
             })
             .map_err(vex_err)?;
 
-        results_to_py(py, results)
+        results_to_py(py, results, false)
     }
 
     fn delete(&self, ids: Vec<String>) -> PyResult<Vec<bool>> {

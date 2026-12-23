@@ -110,6 +110,7 @@ def test_upsert_and_query(client):
     results = coll.query(vector=[1.0, 0.0, 0.0], top_k=2)
     assert len(results) == 2
     assert results[0]["id"] == "a"
+    assert all(r["distance"] == r["score"] for r in results)
 
 
 def test_upsert_with_metadata(client):
