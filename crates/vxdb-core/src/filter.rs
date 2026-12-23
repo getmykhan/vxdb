@@ -72,10 +72,24 @@ impl Filter {
         match self {
             Filter::Eq(field, val) => meta.get(field) == Some(val),
             Filter::Ne(field, val) => meta.get(field) != Some(val),
-            Filter::Gt(field, val) => meta.get(field).is_some_and(|v| cmp_values(v, val) == Some(std::cmp::Ordering::Greater)),
-            Filter::Gte(field, val) => meta.get(field).is_some_and(|v| matches!(cmp_values(v, val), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))),
-            Filter::Lt(field, val) => meta.get(field).is_some_and(|v| cmp_values(v, val) == Some(std::cmp::Ordering::Less)),
-            Filter::Lte(field, val) => meta.get(field).is_some_and(|v| matches!(cmp_values(v, val), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))),
+            Filter::Gt(field, val) => meta
+                .get(field)
+                .is_some_and(|v| cmp_values(v, val) == Some(std::cmp::Ordering::Greater)),
+            Filter::Gte(field, val) => meta.get(field).is_some_and(|v| {
+                matches!(
+                    cmp_values(v, val),
+                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                )
+            }),
+            Filter::Lt(field, val) => meta
+                .get(field)
+                .is_some_and(|v| cmp_values(v, val) == Some(std::cmp::Ordering::Less)),
+            Filter::Lte(field, val) => meta.get(field).is_some_and(|v| {
+                matches!(
+                    cmp_values(v, val),
+                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                )
+            }),
             Filter::In(field, vals) => meta.get(field).is_some_and(|v| vals.contains(v)),
             Filter::Nin(field, vals) => meta.get(field).is_none_or(|v| !vals.contains(v)),
             Filter::And(subs) => subs.iter().all(|f| f.matches(meta)),
@@ -101,7 +115,9 @@ impl Filter {
                 params.push(val.clone());
                 format!(
                     "(json_extract(data, '$.{}') IS NULL OR json_extract(data, '$.{}') != ?{})",
-                    field, field, params.len()
+                    field,
+                    field,
+                    params.len()
                 )
             }
             Filter::Gt(field, val) => {
@@ -204,7 +220,10 @@ mod tests {
     use std::collections::HashMap;
 
     fn meta(pairs: &[(&str, Value)]) -> Metadata {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
     }
 
     #[test]

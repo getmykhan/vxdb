@@ -127,9 +127,7 @@ mod tests {
                     .method("POST")
                     .uri("/collections")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        r#"{"name":"docs","dimension":3}"#,
-                    ))
+                    .body(Body::from(r#"{"name":"docs","dimension":3}"#))
                     .unwrap(),
             )
             .await
@@ -243,9 +241,7 @@ mod tests {
                     .method("POST")
                     .uri("/collections/docs/query")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        r#"{"vector":[1,0,0],"top_k":2}"#,
-                    ))
+                    .body(Body::from(r#"{"vector":[1,0,0],"top_k":2}"#))
                     .unwrap(),
             )
             .await
@@ -469,7 +465,11 @@ mod tests {
 
         // "both" should rank well (top 2) because it matches both vector and keyword
         let both_idx = results.iter().position(|r| r["id"] == "both").unwrap();
-        assert!(both_idx <= 1, "expected 'both' in top 2, got position {}", both_idx);
+        assert!(
+            both_idx <= 1,
+            "expected 'both' in top 2, got position {}",
+            both_idx
+        );
     }
 
     // --- Persistence (--path) ---

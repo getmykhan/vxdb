@@ -59,8 +59,7 @@ impl MetadataStore {
             .map_err(|e| VexError::Internal(e.to_string()))?;
         }
 
-        tx.commit()
-            .map_err(|e| VexError::Internal(e.to_string()))?;
+        tx.commit().map_err(|e| VexError::Internal(e.to_string()))?;
         Ok(())
     }
 
@@ -119,7 +118,11 @@ impl MetadataStore {
 
     /// Query metadata with a raw SQL WHERE clause on JSON fields.
     /// Used internally by the filter engine.
-    pub fn query_ids_where(&self, where_clause: &str, params_vec: &[&dyn rusqlite::types::ToSql]) -> VexResult<Vec<String>> {
+    pub fn query_ids_where(
+        &self,
+        where_clause: &str,
+        params_vec: &[&dyn rusqlite::types::ToSql],
+    ) -> VexResult<Vec<String>> {
         let sql = format!("SELECT id FROM metadata WHERE {}", where_clause);
         let mut stmt = self
             .conn
@@ -225,10 +228,16 @@ mod tests {
         {
             let store = MetadataStore::create(&path).unwrap();
             store
-                .put("a", &HashMap::from([("val".into(), serde_json::json!("hello"))]))
+                .put(
+                    "a",
+                    &HashMap::from([("val".into(), serde_json::json!("hello"))]),
+                )
                 .unwrap();
             store
-                .put("b", &HashMap::from([("val".into(), serde_json::json!("world"))]))
+                .put(
+                    "b",
+                    &HashMap::from([("val".into(), serde_json::json!("world"))]),
+                )
                 .unwrap();
         }
 

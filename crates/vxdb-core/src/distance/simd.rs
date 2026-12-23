@@ -26,7 +26,11 @@ pub(crate) mod neon {
         let mut i = 0;
         while i + 32 <= n {
             for (j, s) in acc.iter_mut().enumerate() {
-                *s = vfmaq_f32(*s, vld1q_f32(pa.add(i + 4 * j)), vld1q_f32(pb.add(i + 4 * j)));
+                *s = vfmaq_f32(
+                    *s,
+                    vld1q_f32(pa.add(i + 4 * j)),
+                    vld1q_f32(pb.add(i + 4 * j)),
+                );
             }
             i += 32;
         }

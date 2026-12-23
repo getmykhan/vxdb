@@ -104,15 +104,24 @@ mod tests {
                 let b: Vec<f32> = (0..dim).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
                 let want = m.distance(&a, &b);
                 let got = m.distance_cached(&a, m.norm_factor(&a), &b, m.norm_factor(&b));
-                assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{m:?} dim={dim}: {got} vs {want}");
+                assert!(
+                    (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "{m:?} dim={dim}: {got} vs {want}"
+                );
             }
         }
         // A zero vector keeps cosine's 1.0, from either side.
         let z = [0.0f32; 4];
         let v = [1.0f32, 2.0, 3.0, 4.0];
         let c = Metric::Cosine;
-        assert_eq!(c.distance_cached(&z, c.norm_factor(&z), &v, c.norm_factor(&v)), 1.0);
-        assert_eq!(c.distance_cached(&v, c.norm_factor(&v), &z, c.norm_factor(&z)), 1.0);
+        assert_eq!(
+            c.distance_cached(&z, c.norm_factor(&z), &v, c.norm_factor(&v)),
+            1.0
+        );
+        assert_eq!(
+            c.distance_cached(&v, c.norm_factor(&v), &z, c.norm_factor(&z)),
+            1.0
+        );
         assert_eq!(c.distance(&z, &v), 1.0);
     }
 

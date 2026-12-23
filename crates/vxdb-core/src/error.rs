@@ -44,7 +44,10 @@ mod tests {
 
     #[test]
     fn test_dimension_mismatch_display() {
-        let e = VexError::DimensionMismatch { expected: 384, got: 128 };
+        let e = VexError::DimensionMismatch {
+            expected: 384,
+            got: 128,
+        };
         assert_eq!(e.to_string(), "dimension mismatch: expected 384, got 128");
     }
 
